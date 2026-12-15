@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yvibe.local/schemas/session-event.schema.json",
+  "title": "SessionEvent",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "type": {
+      "enum": [
+        "task_received",
+        "context_added",
+        "planning_requested",
+        "planning_result",
+        "plan_approved",
+        "plan_changes_requested",
+        "plan_rejected",
+        "worker_dispatched",
+        "worker_result",
+        "verification_result",
+        "escalation",
+        "human_question",
+        "human_answer",
+        "step_state_changed",
+        "session_paused",
+        "session_resumed",
+        "session_completed"
+      ]
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "event_id",
+    "session_id",
+    "timestamp",
+    "type",
+    "payload"
+  ]
+}

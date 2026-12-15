@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yvibe.local/schemas/worker-dispatch.schema.json",
+  "title": "WorkerDispatch",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plan_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plan_version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "step_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "worker_task": {
+      "type": "string",
+      "minLength": 1
+    },
+    "context": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "file",
+              "symbol",
+              "note",
+              "artifact"
+            ]
+          },
+          "ref": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "content": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "content"
+        ]
+      }
+    },
+    "done_when": {
+      "type": "string",
+      "minLength": 1
+    },
+    "verification_criterion": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow_edit": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny_edit": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "allow_edit",
+        "deny_edit"
+      ]
+    }
+  },
+  "required": [
+    "task_id",
+    "session_id",
+    "plan_id",
+    "plan_version",
+    "step_id",
+    "attempt",
+    "worker_task",
+    "context",
+    "done_when",
+    "verification_criterion",
+    "scope"
+  ]
+}

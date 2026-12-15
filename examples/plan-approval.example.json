@@ -1,0 +1,8 @@
+{
+  "task_id": "task-001",
+  "plan_id": "plan-a",
+  "plan_version": 1,
+  "decision": "approved",
+  "feedback": null,
+  "approved_at": "2026-12-14T20:00:00+01:00"
+}

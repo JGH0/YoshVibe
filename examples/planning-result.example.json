@@ -1,0 +1,46 @@
+{
+  "task_id": "task-001",
+  "status": "plans_proposed",
+  "plans": [
+    {
+      "plan_id": "plan-a",
+      "version": 1,
+      "title": "Extend the existing service",
+      "summary": "Reuse the current service structure and add the requested capability.",
+      "goal": "Add the requested capability without changing existing public interfaces.",
+      "approach": "Extend the existing service and add focused tests.",
+      "steps": [
+        {
+          "id": "step-1",
+          "worker_task": "Implement the service change and focused unit tests.",
+          "worker_model_hint": "intermediate",
+          "context_refs": [
+            {"kind": "file", "path": "src/service.py"},
+            {"kind": "file", "path": "tests/test_service.py"},
+            {"kind": "note", "text": "Preserve the existing public interface."}
+          ],
+          "done_when": "The new unit tests pass and existing service tests remain green.",
+          "verify": "mechanical",
+          "verification_criterion": "Run the focused test suite and require exit code 0.",
+          "depends_on": [],
+          "max_retries": 1,
+          "scope": {
+            "allow_edit": ["src/service.py", "tests/test_service.py"],
+            "deny_edit": ["migrations/**", "config/production/**"]
+          }
+        }
+      ],
+      "assumptions": ["The existing service is the intended integration point."],
+      "risks": ["The existing service may contain undocumented callers."],
+      "advantages": ["Small change surface."],
+      "disadvantages": ["May preserve limitations of the existing design."],
+      "open_questions": []
+    }
+  ],
+  "recommendation": {
+    "plan_id": "plan-a",
+    "reasoning": "It meets the requirements with the smallest change surface."
+  },
+  "blocker": null,
+  "missing_information": []
+}
