@@ -137,14 +137,33 @@ Phase 3 modules and contract updates:
 - `tests/execution.rs` — Worker dispatch, scope enforcement, context
   materialisation, WorkerResult validation, and verification tests.
 
-## Phase 4 — sequential multi-step execution
+## Phase 4 — sequential multi-step execution (implemented)
 
-- [ ] Topologically order steps.
-- [ ] Execute only ready steps.
-- [ ] Persist every dispatch/result/state transition.
-- [ ] Implement bounded retries.
-- [ ] Include failure evidence in retries.
-- [ ] Escalate exhausted failures to Manager.
+- [x] Topologically order steps.
+- [x] Execute only ready steps.
+- [x] Persist every dispatch/result/state transition.
+- [x] Implement bounded retries.
+- [x] Include failure evidence in retries.
+- [x] Escalate exhausted failures to Manager.
+
+Phase 4 additions:
+
+- `src/model.rs` — `ordered_steps` returns a deterministic topological
+  ordering, with independent steps keeping their planned order.
+- `src/conductor.rs` — `execute_ready_steps` runs ready steps sequentially in
+  dependency order and stops on the first pause or escalation. Each step gets
+  at most `1 + max_retries` Worker attempts. Failed attempts record
+  `FAILED -> RETRYING -> DISPATCHED` state transitions, and the next dispatch
+  includes a materialised note with the previous errors, verification command,
+  exit code, and output tail.
+- Exhausted retries and blocked Workers record a validated `Escalation`
+  (kind `replan`, with per-attempt evidence) and move the step and session to
+  `REPLANNING` instead of marking success.
+- `src/bin/yvibe.rs` and `src/chat/engine.rs` execute the whole ready sequence
+  after approval and render each step's outcome.
+- `tests/execution.rs` — topological ordering, dependency gating, bounded
+  retries with Worker/verification evidence, escalation evidence, and stopping
+  downstream steps after failure.
 
 ## Phase 5 — replanning and resume
 

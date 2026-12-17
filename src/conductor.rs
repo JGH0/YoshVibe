@@ -1,12 +1,14 @@
-//! Conductor workflow: plan, approve, request changes, reject, and execute one
-//! approved Worker step.
+//! Conductor workflow: plan, approve, request changes, reject, and execute
+//! approved Worker steps sequentially.
 //!
 //! `ExecutionMode::DryRun` records approvals but refuses every Worker dispatch.
-//! `ExecutionMode::Execute` dispatches one ready step from an explicitly
-//! approved plan version through a configured [`WorkerAdapter`], enforces edit
-//! scope, runs the step's deterministic verification command, and only marks
-//! the step complete when verification passes.
+//! `ExecutionMode::Execute` dispatches ready steps of an explicitly approved
+//! plan version in deterministic topological order through a configured
+//! [`WorkerAdapter`], enforces edit scope, runs each step's deterministic
+//! verification command, retries failures with the previous evidence up to the
+//! step's `max_retries`, and escalates exhausted failures to the Manager.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use chrono::Utc;
@@ -19,8 +21,9 @@ use crate::ids::{PlanId, PlanRef, SessionId, StepId};
 use crate::manager::ManagerAdapter;
 use crate::materialize::{context_hash, materialize_context};
 use crate::model::{
-    ApprovalDecision, Plan, PlanApproval, PlanRequest, PlanStep, PlanningResult, Task,
-    WorkerDispatch, WorkerResult, WorkerStatus,
+    ApprovalDecision, DispatchContext, DispatchContextKind, Escalation, EscalationKind, Plan,
+    PlanApproval, PlanRequest, PlanStep, PlanningResult, Task, WorkerDispatch, WorkerResult,
+    WorkerStatus, ordered_steps,
 };
 use crate::project::ProjectPaths;
 use crate::scope::{AppliedChange, apply_changes};
@@ -50,6 +53,97 @@ pub struct StepExecution {
     pub applied_changes: Vec<AppliedChange>,
     pub passed: bool,
     pub failure_reason: Option<String>,
+}
+
+/// Evidence from one failed attempt, reused as retry context and escalation
+/// evidence.
+#[derive(Clone, Debug)]
+struct FailureEvidence {
+    attempt: u32,
+    reason: String,
+    worker_status: Option<&'static str>,
+    verification: Option<VerificationOutcome>,
+}
+
+impl FailureEvidence {
+    fn new(
+        attempt: u32,
+        reason: String,
+        worker_status: Option<&'static str>,
+        verification: Option<VerificationOutcome>,
+    ) -> Self {
+        Self {
+            attempt,
+            reason,
+            worker_status,
+            verification,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut value = json!({
+            "attempt": self.attempt,
+            "reason": self.reason,
+        });
+        if let Some(status) = self.worker_status {
+            value["worker_status"] = json!(status);
+        }
+        if let Some(verification) = &self.verification {
+            value["verification"] = json!({
+                "command": verification.command,
+                "exit_code": verification.exit_code,
+                "passed": verification.passed,
+                "timed_out": verification.timed_out,
+                "output_tail": verification.output_tail,
+            });
+        }
+        value
+    }
+}
+
+fn worker_status_name(status: WorkerStatus) -> &'static str {
+    match status {
+        WorkerStatus::Success => "success",
+        WorkerStatus::Failed => "failed",
+        WorkerStatus::NeedsContext => "needs_context",
+        WorkerStatus::NeedsHuman => "needs_human",
+        WorkerStatus::Blocked => "blocked",
+    }
+}
+
+fn render_retry_evidence(step_id: &StepId, failures: &[FailureEvidence]) -> String {
+    let mut text = format!(
+        "Previous attempt(s) for step `{step_id}` failed. Fix the cause using this evidence; \
+         stay within the approved task and edit scope.\n"
+    );
+    for failure in failures {
+        let _ = writeln!(
+            text,
+            "\nAttempt {} failed: {}",
+            failure.attempt, failure.reason
+        );
+        if let Some(status) = failure.worker_status {
+            let _ = writeln!(text, "Worker status: {status}");
+        }
+        if let Some(verification) = &failure.verification {
+            let _ = writeln!(text, "Verification command: {}", verification.command);
+            let _ = writeln!(
+                text,
+                "Verification exit code: {} (timed out: {})",
+                verification.exit_code, verification.timed_out
+            );
+            if !verification.output_tail.trim().is_empty() {
+                text.push_str("Verification output tail:\n");
+                text.push_str(verification.output_tail.trim_end());
+                text.push('\n');
+            }
+        }
+    }
+    text
+}
+
+fn can_retry(step: &PlanStep, attempt: u32) -> bool {
+    attempt <= u32::from(step.max_retries)
 }
 
 pub struct Conductor<M: ManagerAdapter> {
@@ -320,8 +414,24 @@ impl<M: ManagerAdapter> Conductor<M> {
         }
     }
 
+    /// Execute every currently ready step of the active approved plan in
+    /// sequence. Stops after a step fails, pauses, or escalates to replanning.
+    pub fn execute_ready_steps(&mut self) -> Result<Vec<StepExecution>> {
+        let mut executions = Vec::new();
+        while self.session.state() == SessionState::Executing {
+            let execution = self.execute_next_step()?;
+            let passed = execution.passed;
+            executions.push(execution);
+            if !passed {
+                break;
+            }
+        }
+        Ok(executions)
+    }
+
     /// Execute the next ready step of the active approved plan (one Worker,
-    /// one step). Dependencies must already be complete.
+    /// one step, with bounded internal retries on failure). Dependencies must
+    /// already be complete.
     pub fn execute_next_step(&mut self) -> Result<StepExecution> {
         self.execute_step_inner(None)
     }
@@ -377,7 +487,7 @@ impl<M: ManagerAdapter> Conductor<M> {
             ))
         })?;
 
-        let step = select_step(&plan, &self.session, requested)?;
+        let step = select_step(&plan, &self.session, requested)?.clone();
         for dependency in &step.depends_on {
             if self.session.step_state(dependency) != StepState::Completed {
                 return Err(Error::Invalid(format!(
@@ -409,194 +519,368 @@ impl<M: ManagerAdapter> Conductor<M> {
                 ))
             })?;
 
-        let events = self.session.events()?;
-        let context = materialize_context(Path::new(&task.repo_root), &step.context_refs, &events)?;
-        let hash = context_hash(&context)?;
-        let item_hashes: Vec<Value> = context
-            .iter()
-            .map(|item| {
-                Ok(json!({
-                    "kind": item.kind,
-                    "ref": item.reference,
-                    "path": item.path,
-                    "name": item.name,
-                    "lines": item.lines,
-                    "hash": context_hash(std::slice::from_ref(item))?,
-                }))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        self.session.record_context_added(json!({
-            "plan_id": active.plan_id.clone(),
-            "plan_version": active.version,
-            "step_id": step.id.clone(),
-            "context_hash": hash.clone(),
-            "items": item_hashes,
-        }))?;
+        let mut failures: Vec<FailureEvidence> = Vec::new();
 
-        let attempt = self.session.next_attempt(&step.id)?;
-        let dispatch = WorkerDispatch {
-            task_id: task_id.clone(),
-            session_id: self.session.id().clone(),
-            plan_id: active.plan_id.clone(),
-            plan_version: active.version,
-            step_id: step.id.clone(),
-            attempt,
-            worker_task: step.worker_task.clone(),
-            context,
-            done_when: step.done_when.clone(),
-            verification_criterion: step.verification_criterion.clone(),
-            scope: step.scope.clone(),
-        };
-        self.validate_dispatch(&dispatch)?;
-        dispatch.validate()?;
+        loop {
+            let attempt = self.session.next_attempt(&step.id)?;
+            let events = self.session.events()?;
+            let mut context =
+                materialize_context(Path::new(&task.repo_root), &step.context_refs, &events)?;
+            if !failures.is_empty() {
+                context.push(DispatchContext {
+                    kind: DispatchContextKind::Note,
+                    reference: Some(format!("retry-evidence-{attempt}")),
+                    path: None,
+                    name: None,
+                    lines: None,
+                    content: render_retry_evidence(&step.id, &failures),
+                });
+            }
+            let hash = context_hash(&context)?;
+            let item_hashes: Vec<Value> = context
+                .iter()
+                .map(|item| {
+                    Ok(json!({
+                        "kind": item.kind,
+                        "ref": item.reference,
+                        "path": item.path,
+                        "name": item.name,
+                        "lines": item.lines,
+                        "hash": context_hash(std::slice::from_ref(item))?,
+                    }))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            self.session.record_context_added(json!({
+                "plan_id": active.plan_id.clone(),
+                "plan_version": active.version,
+                "step_id": step.id.clone(),
+                "attempt": attempt,
+                "context_hash": hash.clone(),
+                "items": item_hashes,
+            }))?;
 
-        self.session
-            .transition_step(&step.id, StepState::Dispatched)?;
-        self.session.record_worker_dispatch(&dispatch)?;
+            let dispatch = WorkerDispatch {
+                task_id: task_id.clone(),
+                session_id: self.session.id().clone(),
+                plan_id: active.plan_id.clone(),
+                plan_version: active.version,
+                step_id: step.id.clone(),
+                attempt,
+                worker_task: step.worker_task.clone(),
+                context,
+                done_when: step.done_when.clone(),
+                verification_criterion: step.verification_criterion.clone(),
+                scope: step.scope.clone(),
+            };
+            self.validate_dispatch(&dispatch)?;
+            dispatch.validate()?;
 
-        let mut execution = StepExecution {
-            plan_id: active.plan_id.clone(),
-            plan_version: active.version,
-            step_id: step.id.clone(),
-            attempt,
-            context_hash: Some(hash),
-            worker_result: None,
-            verification: None,
-            applied_changes: Vec::new(),
-            passed: false,
-            failure_reason: None,
-        };
+            self.session
+                .transition_step(&step.id, StepState::Dispatched)?;
+            self.session.record_worker_dispatch(&dispatch)?;
 
-        let worker_result = {
-            let worker = self.worker.as_ref().expect("worker checked above");
-            worker.execute(&dispatch)
-        };
-        let worker_result = match worker_result {
-            Ok(result) => result,
-            Err(error) => {
-                let reason = format!("Worker adapter failed: {error}");
-                self.fail_dispatched_step(&step.id, &reason)?;
+            let mut execution = StepExecution {
+                plan_id: active.plan_id.clone(),
+                plan_version: active.version,
+                step_id: step.id.clone(),
+                attempt,
+                context_hash: Some(hash),
+                worker_result: None,
+                verification: None,
+                applied_changes: Vec::new(),
+                passed: false,
+                failure_reason: None,
+            };
+
+            let worker_result = {
+                let worker = self.worker.as_ref().expect("worker checked above");
+                worker.execute(&dispatch)
+            };
+            let worker_result = match worker_result {
+                Ok(result) => result,
+                Err(error) => {
+                    let reason = format!("Worker adapter failed: {error}");
+                    self.session.transition_step(&step.id, StepState::Failed)?;
+                    failures.push(FailureEvidence::new(attempt, reason.clone(), None, None));
+                    if can_retry(&step, attempt) {
+                        self.session
+                            .transition_step(&step.id, StepState::Retrying)?;
+                        continue;
+                    }
+                    execution.failure_reason = Some(reason.clone());
+                    self.escalate_step_failure(
+                        &active,
+                        &step,
+                        EscalationKind::Replan,
+                        format!(
+                            "step `{}` exhausted retries (max_retries={}) after {} attempt(s): {reason}",
+                            step.id, step.max_retries, attempt
+                        ),
+                        &failures,
+                    )?;
+                    return Err(error);
+                }
+            };
+            if let Err(error) = worker_result.validate_result_for_dispatch(&dispatch) {
+                let reason = format!("WorkerResult rejected: {error}");
+                self.session.transition_step(&step.id, StepState::Failed)?;
+                failures.push(FailureEvidence::new(attempt, reason.clone(), None, None));
+                if can_retry(&step, attempt) {
+                    self.session
+                        .transition_step(&step.id, StepState::Retrying)?;
+                    continue;
+                }
+                execution.failure_reason = Some(reason.clone());
+                self.escalate_step_failure(
+                    &active,
+                    &step,
+                    EscalationKind::Replan,
+                    format!(
+                        "step `{}` exhausted retries (max_retries={}) after {} attempt(s): {reason}",
+                        step.id, step.max_retries, attempt
+                    ),
+                    &failures,
+                )?;
                 return Err(error);
             }
-        };
-        if let Err(error) = worker_result.validate_result_for_dispatch(&dispatch) {
-            let reason = format!("WorkerResult rejected: {error}");
-            self.fail_dispatched_step(&step.id, &reason)?;
-            return Err(error);
-        }
-        self.session.record_worker_result(&worker_result)?;
-        execution.worker_result = Some(worker_result.clone());
+            self.session.record_worker_result(&worker_result)?;
+            execution.worker_result = Some(worker_result.clone());
 
-        if worker_result.status != WorkerStatus::Success {
-            let reason = match worker_result.status {
-                WorkerStatus::NeedsContext => format!(
-                    "Worker needs context: {}",
-                    worker_result
-                        .context_request
-                        .as_deref()
-                        .unwrap_or("(unspecified)")
-                ),
-                WorkerStatus::NeedsHuman => format!(
-                    "Worker needs human input: {}",
-                    worker_result.question.as_deref().unwrap_or("(unspecified)")
-                ),
-                WorkerStatus::Failed => format!(
-                    "Worker failed: {}",
-                    worker_result.error.as_deref().unwrap_or("(unspecified)")
-                ),
-                WorkerStatus::Blocked => format!(
-                    "Worker blocked: {}",
-                    worker_result.error.as_deref().unwrap_or("(unspecified)")
-                ),
-                WorkerStatus::Success => unreachable!(),
+            if worker_result.status != WorkerStatus::Success {
+                let status = worker_status_name(worker_result.status);
+                let reason = match worker_result.status {
+                    WorkerStatus::NeedsContext => format!(
+                        "Worker needs context: {}",
+                        worker_result
+                            .context_request
+                            .as_deref()
+                            .unwrap_or("(unspecified)")
+                    ),
+                    WorkerStatus::NeedsHuman => format!(
+                        "Worker needs human input: {}",
+                        worker_result.question.as_deref().unwrap_or("(unspecified)")
+                    ),
+                    WorkerStatus::Failed => format!(
+                        "Worker failed: {}",
+                        worker_result.error.as_deref().unwrap_or("(unspecified)")
+                    ),
+                    WorkerStatus::Blocked => format!(
+                        "Worker blocked: {}",
+                        worker_result.error.as_deref().unwrap_or("(unspecified)")
+                    ),
+                    WorkerStatus::Success => unreachable!(),
+                };
+                execution.failure_reason = Some(reason.clone());
+                match worker_result.status {
+                    WorkerStatus::NeedsContext => {
+                        self.session
+                            .transition_step(&step.id, StepState::NeedsContext)?;
+                        self.session.pause(reason)?;
+                        return Ok(execution);
+                    }
+                    WorkerStatus::NeedsHuman => {
+                        self.session.transition_step(&step.id, StepState::Failed)?;
+                        self.session.pause(reason)?;
+                        return Ok(execution);
+                    }
+                    WorkerStatus::Blocked => {
+                        self.session.transition_step(&step.id, StepState::Failed)?;
+                        failures.push(FailureEvidence::new(
+                            attempt,
+                            reason.clone(),
+                            Some(status),
+                            None,
+                        ));
+                        self.escalate_step_failure(
+                            &active,
+                            &step,
+                            EscalationKind::Replan,
+                            format!("step `{}` was blocked: {reason}", step.id),
+                            &failures,
+                        )?;
+                        return Ok(execution);
+                    }
+                    WorkerStatus::Failed => {
+                        self.session.transition_step(&step.id, StepState::Failed)?;
+                        failures.push(FailureEvidence::new(
+                            attempt,
+                            reason.clone(),
+                            Some(status),
+                            None,
+                        ));
+                        if can_retry(&step, attempt) {
+                            self.session
+                                .transition_step(&step.id, StepState::Retrying)?;
+                            continue;
+                        }
+                        self.escalate_step_failure(
+                            &active,
+                            &step,
+                            EscalationKind::Replan,
+                            format!(
+                                "step `{}` exhausted retries (max_retries={}) after {} attempt(s): {reason}",
+                                step.id, step.max_retries, attempt
+                            ),
+                            &failures,
+                        )?;
+                        return Ok(execution);
+                    }
+                    WorkerStatus::Success => unreachable!(),
+                }
+            }
+
+            // A Worker `success` is not proof of completion: verify scope and run
+            // the deterministic command before marking the step complete.
+            self.session.transition(SessionState::Verifying)?;
+            self.session
+                .transition_step(&step.id, StepState::Verifying)?;
+
+            match apply_changes(
+                Path::new(&task.repo_root),
+                &step.scope,
+                &worker_result.changes,
+            ) {
+                Ok(applied) => execution.applied_changes = applied,
+                Err(error) => {
+                    let reason = format!("edit scope or file application failed: {error}");
+                    self.fail_verifying_step(&execution, &command, &reason)?;
+                    execution.failure_reason = Some(reason.clone());
+                    let verification = VerificationOutcome {
+                        command: command.clone(),
+                        exit_code: -1,
+                        passed: false,
+                        timed_out: false,
+                        output_tail: reason.clone(),
+                    };
+                    failures.push(FailureEvidence::new(
+                        attempt,
+                        reason.clone(),
+                        None,
+                        Some(verification),
+                    ));
+                    if can_retry(&step, attempt) {
+                        self.prepare_retry_after_verifying(&step.id)?;
+                        continue;
+                    }
+                    self.escalate_step_failure(
+                        &active,
+                        &step,
+                        EscalationKind::Replan,
+                        format!(
+                            "step `{}` exhausted retries (max_retries={}) after {} attempt(s): {reason}",
+                            step.id, step.max_retries, attempt
+                        ),
+                        &failures,
+                    )?;
+                    return Ok(execution);
+                }
+            }
+
+            let outcome = match run_verification(
+                Path::new(&task.repo_root),
+                &command,
+                &self.verification_options,
+            ) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let reason = error.to_string();
+                    self.fail_verifying_step(&execution, &command, &reason)?;
+                    execution.failure_reason = Some(reason.clone());
+                    let verification = VerificationOutcome {
+                        command: command.clone(),
+                        exit_code: -1,
+                        passed: false,
+                        timed_out: false,
+                        output_tail: reason.clone(),
+                    };
+                    failures.push(FailureEvidence::new(
+                        attempt,
+                        reason.clone(),
+                        None,
+                        Some(verification),
+                    ));
+                    if can_retry(&step, attempt) {
+                        self.prepare_retry_after_verifying(&step.id)?;
+                        continue;
+                    }
+                    self.escalate_step_failure(
+                        &active,
+                        &step,
+                        EscalationKind::Replan,
+                        format!(
+                            "step `{}` exhausted retries (max_retries={}) after {} attempt(s): {reason}",
+                            step.id, step.max_retries, attempt
+                        ),
+                        &failures,
+                    )?;
+                    return Ok(execution);
+                }
             };
-            if worker_result.status == WorkerStatus::NeedsContext {
-                self.session
-                    .transition_step(&step.id, StepState::NeedsContext)?;
-            } else {
+
+            self.session.record_verification_result(json!({
+                "plan_id": execution.plan_id.clone(),
+                "plan_version": execution.plan_version,
+                "step_id": execution.step_id.clone(),
+                "attempt": execution.attempt,
+                "command": outcome.command.clone(),
+                "exit_code": outcome.exit_code,
+                "passed": outcome.passed,
+                "timed_out": outcome.timed_out,
+                "output_tail": outcome.output_tail.clone(),
+                "applied_changes": execution.applied_changes.clone(),
+            }))?;
+            execution.verification = Some(outcome.clone());
+
+            if !outcome.passed {
+                let reason = if outcome.timed_out {
+                    format!("verification command timed out: {}", outcome.command)
+                } else {
+                    format!(
+                        "verification command failed with exit code {}: {}",
+                        outcome.exit_code, outcome.command
+                    )
+                };
                 self.session.transition_step(&step.id, StepState::Failed)?;
-            }
-            self.session.pause(reason.clone())?;
-            execution.failure_reason = Some(reason);
-            return Ok(execution);
-        }
-
-        // A Worker `success` is not proof of completion: verify scope and run
-        // the deterministic command before marking the step complete.
-        self.session.transition(SessionState::Verifying)?;
-        self.session
-            .transition_step(&step.id, StepState::Verifying)?;
-
-        match apply_changes(
-            Path::new(&task.repo_root),
-            &step.scope,
-            &worker_result.changes,
-        ) {
-            Ok(applied) => execution.applied_changes = applied,
-            Err(error) => {
-                let reason = format!("edit scope or file application failed: {error}");
-                self.fail_verifying_step(&execution, &command, &reason)?;
-                execution.failure_reason = Some(reason);
+                execution.failure_reason = Some(reason.clone());
+                failures.push(FailureEvidence::new(
+                    attempt,
+                    reason.clone(),
+                    None,
+                    Some(outcome.clone()),
+                ));
+                if can_retry(&step, attempt) {
+                    self.session
+                        .transition_step(&step.id, StepState::Retrying)?;
+                    self.session.transition(SessionState::Executing)?;
+                    continue;
+                }
+                self.escalate_step_failure(
+                    &active,
+                    &step,
+                    EscalationKind::Replan,
+                    format!(
+                        "step `{}` exhausted retries (max_retries={}) after {} attempt(s): {reason}",
+                        step.id, step.max_retries, attempt
+                    ),
+                    &failures,
+                )?;
                 return Ok(execution);
             }
-        }
 
-        let outcome = match run_verification(
-            Path::new(&task.repo_root),
-            &command,
-            &self.verification_options,
-        ) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                let reason = error.to_string();
-                self.fail_verifying_step(&execution, &command, &reason)?;
-                execution.failure_reason = Some(reason);
-                return Ok(execution);
-            }
-        };
-
-        self.session.record_verification_result(json!({
-            "plan_id": execution.plan_id.clone(),
-            "plan_version": execution.plan_version,
-            "step_id": execution.step_id.clone(),
-            "attempt": execution.attempt,
-            "command": outcome.command.clone(),
-            "exit_code": outcome.exit_code,
-            "passed": outcome.passed,
-            "timed_out": outcome.timed_out,
-            "output_tail": outcome.output_tail.clone(),
-            "applied_changes": execution.applied_changes.clone(),
-        }))?;
-        execution.verification = Some(outcome.clone());
-
-        if !outcome.passed {
-            let reason = if outcome.timed_out {
-                format!("verification command timed out: {}", outcome.command)
+            self.session
+                .transition_step(&step.id, StepState::Completed)?;
+            let all_complete = plan
+                .steps
+                .iter()
+                .all(|step| self.session.step_state(&step.id) == StepState::Completed);
+            if all_complete {
+                self.session.complete()?;
             } else {
-                format!(
-                    "verification command failed with exit code {}: {}",
-                    outcome.exit_code, outcome.command
-                )
-            };
-            self.session.transition_step(&step.id, StepState::Failed)?;
-            self.session.pause(reason.clone())?;
-            execution.failure_reason = Some(reason);
+                self.session.transition(SessionState::Executing)?;
+            }
+            execution.passed = true;
             return Ok(execution);
         }
-
-        self.session
-            .transition_step(&step.id, StepState::Completed)?;
-        let all_complete = plan
-            .steps
-            .iter()
-            .all(|step| self.session.step_state(&step.id) == StepState::Completed);
-        if all_complete {
-            self.session.complete()?;
-        } else {
-            self.session.transition(SessionState::Executing)?;
-        }
-        execution.passed = true;
-        Ok(execution)
     }
 
     fn validate_dispatch(&self, dispatch: &WorkerDispatch) -> Result<()> {
@@ -665,16 +949,6 @@ impl<M: ManagerAdapter> Conductor<M> {
         Ok(())
     }
 
-    fn fail_dispatched_step(&mut self, step_id: &StepId, reason: &str) -> Result<()> {
-        if self.session.step_state(step_id) == StepState::Dispatched {
-            self.session.transition_step(step_id, StepState::Failed)?;
-        }
-        if self.session.state() == SessionState::Executing {
-            self.session.pause(reason.to_owned())?;
-        }
-        Ok(())
-    }
-
     fn fail_verifying_step(
         &mut self,
         execution: &StepExecution,
@@ -697,8 +971,57 @@ impl<M: ManagerAdapter> Conductor<M> {
             self.session
                 .transition_step(&execution.step_id, StepState::Failed)?;
         }
-        if self.session.state() == SessionState::Verifying {
-            self.session.pause(reason.to_owned())?;
+        Ok(())
+    }
+
+    /// Move a verifier-failed step back into `RETRYING` and return the session
+    /// to `EXECUTING` so the next attempt can be dispatched.
+    fn prepare_retry_after_verifying(&mut self, step_id: &StepId) -> Result<()> {
+        self.session.transition_step(step_id, StepState::Retrying)?;
+        self.session.transition(SessionState::Executing)?;
+        Ok(())
+    }
+
+    /// Record a structured Escalation for the Manager and move the failed step
+    /// and session into `REPLANNING`.
+    fn escalate_step_failure(
+        &mut self,
+        active: &PlanRef,
+        step: &PlanStep,
+        kind: EscalationKind,
+        trigger: String,
+        failures: &[FailureEvidence],
+    ) -> Result<()> {
+        let task_id = self
+            .session
+            .task_id()
+            .cloned()
+            .ok_or_else(|| Error::Invalid("session has no active task".to_owned()))?;
+        let escalation = Escalation {
+            task_id,
+            plan_id: active.plan_id.clone(),
+            plan_version: active.version,
+            kind,
+            trigger,
+            step_id: Some(step.id.clone()),
+            evidence: failures.iter().map(FailureEvidence::to_json).collect(),
+            proposal: None,
+        };
+        self.session.record_escalation(&escalation)?;
+
+        if self.session.step_state(&step.id) == StepState::Failed {
+            self.session
+                .transition_step(&step.id, StepState::Retrying)?;
+        }
+        if self.session.step_state(&step.id) == StepState::Retrying {
+            self.session
+                .transition_step(&step.id, StepState::Replanning)?;
+        }
+        if matches!(
+            self.session.state(),
+            SessionState::Executing | SessionState::Verifying
+        ) {
+            self.session.transition(SessionState::Replanning)?;
         }
         Ok(())
     }
@@ -748,7 +1071,7 @@ fn select_step<'a>(
             });
     }
 
-    for step in &plan.steps {
+    for step in ordered_steps(plan)? {
         let state = session.step_state(&step.id);
         let pending = matches!(state, StepState::Pending | StepState::Ready);
         let deps_complete = step

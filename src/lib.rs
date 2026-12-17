@@ -9,6 +9,8 @@
 //! - Phase 3: Worker model adapters, literal context materialisation, edit
 //!   scope enforcement, single-step dispatch, WorkerResult validation, and
 //!   deterministic verification.
+//! - Phase 4: topological sequential multi-step execution, bounded retries
+//!   with failure evidence, and Manager escalation on exhausted failures.
 //!
 //! The JSON Schemas in `spec/schemas/` are embedded at compile time and remain
 //! the authority for message shape. Types add ergonomics and a second layer of

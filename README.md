@@ -42,7 +42,7 @@ The Conductor is the single source of truth for conversation history, project co
 
 ## Status and implementation approach
 
-Phases 1–3 are implemented in Rust. Phase 1 provides runtime types mirroring the schemas, two-layer validation (JSON Schema plus semantic rules), an append-only JSONL event log, structured session state, and checked session/step state machines. Phase 2 adds Conductor context packaging, Manager adapters, OpenAI-compatible providers, role-based model chains with fallbacks, and plan approval/change/rejection. Phase 3 adds Worker adapters, literal context materialisation, allow/deny edit-scope enforcement, single-step dispatch, WorkerResult validation, deterministic verification commands, and persistent execution evidence. Run `cargo test` to exercise all suites.
+Phases 1–4 are implemented in Rust. Phase 1 provides runtime types mirroring the schemas, two-layer validation (JSON Schema plus semantic rules), an append-only JSONL event log, structured session state, and checked session/step state machines. Phase 2 adds Conductor context packaging, Manager adapters, OpenAI-compatible providers, role-based model chains with fallbacks, and plan approval/change/rejection. Phase 3 adds Worker adapters, literal context materialisation, allow/deny edit-scope enforcement, single-step dispatch, WorkerResult validation, deterministic verification commands, and persistent execution evidence. Phase 4 adds deterministic topological step ordering, sequential execution of ready steps, bounded retries that carry previous failure evidence, and Manager escalation when retries are exhausted. Run `cargo test` to exercise all suites.
 
 ```sh
 # Requires a local Ollama server and the model named above.
@@ -53,7 +53,7 @@ cargo run --bin yvibe -- chat --project /path/to/repo
 # Resume an existing session
 cargo run --bin yvibe -- chat --project /path/to/repo --session <session-id>
 
-# One-shot interactive planning; approving executes one approved step
+# One-shot interactive planning; approving executes ready steps in dependency order
 cargo run --bin yvibe -- plan --project /path/to/repo --task "Add a feature"
 
 # Planning only, without dispatching a Worker
@@ -95,7 +95,7 @@ The chat interface includes a right-side panel showing:
 - Total tokens and cost
 - Context window usage percentage with a visual progress bar
 
-Approving a plan dispatches one Worker for one ready step (sequential in v1). The Conductor materialises only the step's literal context, rejects edits outside the approved allow/deny scope, applies the Worker's structured file changes, and runs the step's deterministic verification command. A step is never marked complete until verification exits 0. Parallel execution, advanced skill loading, and broader Worker tool access are deferred.
+Approving a plan executes ready steps sequentially in deterministic dependency order (v1). For each step the Conductor materialises only the step's literal context, rejects edits outside the approved allow/deny scope, applies the Worker's structured file changes, and runs the step's deterministic verification command. A step is never marked complete until verification exits 0. Failed attempts are retried up to the step's `max_retries`, with the previous failure and verification evidence included in the next dispatch; exhausted retries or blocked Workers record an Escalation and move the session to `REPLANNING`. Parallel execution, advanced skill loading, and broader Worker tool access are deferred.
 
 ## Terminology
 

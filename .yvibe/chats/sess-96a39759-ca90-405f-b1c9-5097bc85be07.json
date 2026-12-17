@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "id": "sess-96a39759-ca90-405f-b1c9-5097bc85be07",
+  "created_at": 1797294364,
+  "updated_at": 1797294364,
+  "title": "New Chat",
+  "project_root": "/home/jgh/yoshvibe",
+  "messages": [],
+  "token_usage": {
+    "by_role": {
+      "assistant": {
+        "input_tokens": 848,
+        "output_tokens": 329,
+        "cost_usd": 0.0,
+        "call_count": 1
+      }
+    },
+    "total_input": 0,
+    "total_output": 0,
+    "total_cost_usd": 0.0
+  },
+  "compacted_at": null
+}

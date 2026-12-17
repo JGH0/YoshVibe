@@ -368,11 +368,17 @@ fn cmd_plan(rest: &[String]) -> yvibe::Result<ExitCode> {
                         println!("Session state: {}.", conductor.session().state());
                         return Ok(ExitCode::SUCCESS);
                     }
-                    println!("Dispatching one Worker for the next ready step…");
-                    let execution = conductor.execute_next_step()?;
-                    print!("{}", format_step_execution(&execution));
-                    println!("Session state: {}.", conductor.session().state());
-                    return Ok(if execution.passed {
+                    println!("Executing ready steps in dependency order…");
+                    let executions = conductor.execute_ready_steps()?;
+                    for execution in &executions {
+                        print!("{}", format_step_execution(execution));
+                    }
+                    let state = conductor.session().state();
+                    println!("Session state: {state}.");
+                    let passed = !executions.is_empty()
+                        && executions.iter().all(|execution| execution.passed)
+                        && state == yvibe::SessionState::Completed;
+                    return Ok(if passed {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::from(1)

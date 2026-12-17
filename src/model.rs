@@ -637,6 +637,58 @@ fn validate_context_ref(contract: &'static str, field: &str, reference: &Context
     Ok(())
 }
 
+/// Return a plan's steps in deterministic topological order.
+///
+/// A step appears only after every step it depends on. Ties between independent
+/// ready steps preserve the order in which the plan listed them, so ordering is
+/// stable across runs.
+pub fn ordered_steps(plan: &Plan) -> Result<Vec<&PlanStep>> {
+    let known: HashSet<&str> = plan.steps.iter().map(|step| step.id.as_str()).collect();
+    for step in &plan.steps {
+        for dependency in &step.depends_on {
+            if !known.contains(dependency.as_str()) {
+                return Err(Error::Invalid(format!(
+                    "step `{}` depends on unknown step `{dependency}`",
+                    step.id
+                )));
+            }
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(plan.steps.len());
+    let mut placed: HashSet<&str> = HashSet::with_capacity(plan.steps.len());
+    while ordered.len() < plan.steps.len() {
+        let mut progressed = false;
+        for step in &plan.steps {
+            if placed.contains(step.id.as_str()) {
+                continue;
+            }
+            if step
+                .depends_on
+                .iter()
+                .all(|dependency| placed.contains(dependency.as_str()))
+            {
+                placed.insert(step.id.as_str());
+                ordered.push(step);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            let blocked: Vec<&str> = plan
+                .steps
+                .iter()
+                .filter(|step| !placed.contains(step.id.as_str()))
+                .map(|step| step.id.as_str())
+                .collect();
+            return Err(Error::Invalid(format!(
+                "dependency cycle involving steps: {}",
+                blocked.join(", ")
+            )));
+        }
+    }
+    Ok(ordered)
+}
+
 /// Returns a comma-separated list of steps participating in a dependency cycle.
 fn find_dependency_cycle(steps: &[PlanStep]) -> Option<String> {
     let index: std::collections::HashMap<&str, usize> = steps

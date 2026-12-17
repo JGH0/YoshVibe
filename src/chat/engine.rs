@@ -599,17 +599,17 @@ impl Engine {
         if let Some(task) = next_worker_task {
             let summary = task.lines().next().unwrap_or(&task).trim();
             self.emit(ChatEvent::Status(format!(
-                "dispatching worker to implement: {summary}"
+                "executing approved plan, starting with: {summary}"
             )));
         }
         self.emit(ChatEvent::Busy(true));
-        let execution = {
+        let executions = {
             let conductor = self
                 .conductor
                 .as_mut()
                 .ok_or_else(|| Error::Invalid("session is not initialised".to_owned()))?;
-            match conductor.execute_next_step() {
-                Ok(execution) => execution,
+            match conductor.execute_ready_steps() {
+                Ok(executions) => executions,
                 Err(error) => {
                     self.emit(ChatEvent::Busy(false));
                     return Err(error);
@@ -617,16 +617,20 @@ impl Engine {
             }
         };
         self.emit(ChatEvent::Busy(false));
-        let passed = execution.passed;
+        let passed = !executions.is_empty() && executions.iter().all(|execution| execution.passed);
         let state = self
             .conductor
             .as_ref()
             .expect("conductor initialised above")
             .session()
             .state();
+        let rendered = executions
+            .iter()
+            .map(format_step_execution)
+            .collect::<Vec<_>>()
+            .join("\n");
         self.emit(ChatEvent::Assistant(format!(
-            "Approved plan `{plan_id}` v{version}.\n\n{}",
-            format_step_execution(&execution)
+            "Approved plan `{plan_id}` v{version}.\n\n{rendered}"
         )));
         if passed && state == SessionState::Completed {
             self.emit(ChatEvent::Assistant(
