@@ -41,8 +41,8 @@ pub use manager::{ManagerAdapter, ModelRouter, OllamaConfig, OpenAiConfig};
 pub use model::*;
 pub use project::ProjectPaths;
 pub use provider::{
-    ModelRef, ModelRole, PROVIDER_TEMPLATES, ProjectConfig, ProviderConfig, ProviderKind,
-    list_models, resolve_api_key, valid_id,
+    ModelCaps, ModelRef, ModelRole, PROVIDER_TEMPLATES, ProjectConfig, ProviderConfig,
+    ProviderKind, list_models, resolve_api_key, valid_id,
 };
 pub use render::format_planning_result;
 pub use session::{STATE_SCHEMA_VERSION, Session, SessionRecord};

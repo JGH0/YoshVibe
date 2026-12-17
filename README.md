@@ -69,6 +69,7 @@ Inside the chat, describe the task. When plans arrive, type a plan number to app
 ```text
 /models   choose Conductor, Manager, and Worker models, with fallbacks
 /connect  add a provider and API key
+/cap      set output-token and context-window caps
 /compact  compact chat history (keep first 2, last 3 messages)
 ```
 

@@ -6,6 +6,8 @@
 //! the project's role-based model chains.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::Duration;
@@ -14,11 +16,12 @@ use crate::conductor::{Conductor, ExecutionMode};
 use crate::config::{ContextOptions, ContextPackage, build_context};
 use crate::error::{Error, Result};
 use crate::ids::SessionId;
-use crate::manager::{ModelRouter, OllamaConfig};
+use crate::manager::{ModelRouter, OllamaConfig, generate_chat_title};
 use crate::model::PlanningResult;
 use crate::project::ProjectPaths;
 use crate::provider::{
-    Credentials, ModelRef, ModelRole, ProjectConfig, ProviderConfig, list_models, resolve_api_key,
+    Credentials, ModelCaps, ModelRef, ModelRole, ProjectConfig, ProviderConfig, list_models,
+    resolve_api_key,
 };
 use crate::render::format_planning_result;
 use crate::state::SessionState;
@@ -42,6 +45,11 @@ pub enum ChatCommand {
         role: ModelRole,
         models: Vec<ModelRef>,
     },
+    /// Persist token caps and rebuild the router with them.
+    SetCaps {
+        max_output_tokens: u32,
+        context_window: u32,
+    },
     /// Compact the chat session history.
     Compact {
         keep_first: usize,
@@ -60,6 +68,10 @@ pub enum ChatEvent {
     },
     /// A message to append to the conversation.
     Assistant(String),
+    /// A transient activity message describing what the Conductor is doing.
+    Status(String),
+    /// Updated chat title, generated independently by the Conductor role.
+    Title(String),
     /// Whether a Manager call is currently in flight.
     Busy(bool),
     /// Current session state and active plan, if any.
@@ -129,6 +141,8 @@ struct Engine {
     latest: Option<PlanningResult>,
     events: Sender<ChatEvent>,
     startup_session: Option<SessionId>,
+    title_started: bool,
+    title_generation: Arc<AtomicU64>,
 }
 
 impl Engine {
@@ -146,6 +160,8 @@ impl Engine {
             latest: None,
             events,
             startup_session: config.session,
+            title_started: false,
+            title_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -176,6 +192,17 @@ impl Engine {
                 }
                 ChatCommand::SetRoleModels { role, models } => {
                     if let Err(error) = self.set_role_models(role, models) {
+                        self.report_error(error);
+                    }
+                }
+                ChatCommand::SetCaps {
+                    max_output_tokens,
+                    context_window,
+                } => {
+                    if let Err(error) = self.set_caps(ModelCaps {
+                        max_output_tokens,
+                        context_window,
+                    }) {
                         self.report_error(error);
                     }
                 }
@@ -265,8 +292,33 @@ impl Engine {
         }
 
         self.conductor = Some(conductor);
+        self.title_started = true;
         self.send_meta();
         Ok(())
+    }
+
+    fn maybe_generate_title(&mut self, text: &str) {
+        if self.title_started || text.trim().is_empty() {
+            return;
+        }
+        self.title_started = true;
+        let generation = self.title_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let config = self.config.clone();
+        let options = self.options.clone();
+        let credentials = self.credentials.clone();
+        let events = self.events.clone();
+        let message = text.trim().to_owned();
+        let fallback = fallback_title(&message);
+        let generation_counter = Arc::clone(&self.title_generation);
+        let _ = thread::Builder::new()
+            .name("yvibe-title".to_owned())
+            .spawn(move || {
+                let title = generate_chat_title(&config, &options, &credentials, &message)
+                    .unwrap_or(fallback);
+                if generation_counter.load(Ordering::SeqCst) == generation {
+                    let _ = events.send(ChatEvent::Title(title));
+                }
+            });
     }
 
     fn handle_text(&mut self, raw: &str) -> Result<()> {
@@ -286,11 +338,14 @@ impl Engine {
             self.new_session();
             return Ok(());
         }
-        if text == "/models" || text == "/connect" {
+        if text == "/models" || text == "/connect" || text == "/cap" {
             // The UI opens a modal for these; refresh its snapshot in case the
             // command was typed directly.
             self.emit(ChatEvent::Config(self.config.clone()));
             return Ok(());
+        }
+        if let Some(rest) = text.strip_prefix("/cap ") {
+            return self.set_caps_command(rest);
         }
 
         if self.conductor.is_none() {
@@ -299,6 +354,11 @@ impl Engine {
                     "There is no active session yet. Describe the task you want planned."
                         .to_owned(),
                 ));
+                return Ok(());
+            }
+            self.maybe_generate_title(text);
+            if let Some(reply) = direct_reply(text) {
+                self.emit(ChatEvent::Assistant(reply));
                 return Ok(());
             }
             return self.start(text);
@@ -323,6 +383,12 @@ impl Engine {
                 "Unknown command `{text}`.\n\n{}",
                 help_text()
             )));
+            return Ok(());
+        }
+
+        self.maybe_generate_title(text);
+        if let Some(reply) = direct_reply(text) {
+            self.emit(ChatEvent::Assistant(reply));
             return Ok(());
         }
 
@@ -399,7 +465,16 @@ impl Engine {
             return Ok(());
         };
 
+        self.emit(ChatEvent::Status(
+            "collecting project context…".to_owned(),
+        ));
         let context = self.build_context(&goal)?;
+        let revised = self.latest.is_some() || !self.notes.is_empty();
+        self.emit(ChatEvent::Status(if revised {
+            "asking manager for a revised plan…".to_owned()
+        } else {
+            "asking manager for a concrete plan…".to_owned()
+        }));
         self.emit(ChatEvent::Busy(true));
         self.emit(ChatEvent::Meta {
             state: "PLANNING".to_owned(),
@@ -500,13 +575,23 @@ impl Engine {
         };
         let plan_id = plan.plan_id.clone();
         let version = plan.version;
+        let next_worker_task = plan.steps.first().map(|step| step.worker_task.clone());
 
+        self.emit(ChatEvent::Status(format!(
+            "recording approval for plan `{plan_id}` v{version}…"
+        )));
         let conductor = self
             .conductor
             .as_mut()
             .ok_or_else(|| Error::Invalid("session is not initialised".to_owned()))?;
         conductor.approve(&plan_id, version)?;
 
+        if let Some(task) = next_worker_task {
+            let summary = task.lines().next().unwrap_or(&task).trim();
+            self.emit(ChatEvent::Status(format!(
+                "giving worker task to implement: {summary} (dry-run: not dispatched yet)"
+            )));
+        }
         self.emit(ChatEvent::Assistant(format!(
             "Approved plan `{plan_id}` v{version}.\n\n\
              Dry-run mode: the approval and active plan are recorded, but no Worker is \
@@ -639,6 +724,10 @@ impl Engine {
             "\nSession dir: {}",
             session.session_dir().display()
         ));
+        message.push_str(&format!(
+            "\nCaps: output {} tokens per attempt, context window {} tokens",
+            self.options.num_predict, self.options.num_ctx
+        ));
         message.push_str("\n\nModels:");
         for role in [ModelRole::Manager, ModelRole::Worker] {
             let chain = self
@@ -750,6 +839,48 @@ impl Engine {
         Ok(())
     }
 
+    fn set_caps(&mut self, caps: ModelCaps) -> Result<()> {
+        self.config.set_caps(caps)?;
+        self.persist_config()?;
+        self.options.num_predict = caps.max_output_tokens;
+        self.options.num_ctx = caps.context_window;
+        self.refresh_router()?;
+        self.emit(ChatEvent::Config(self.config.clone()));
+        self.emit(ChatEvent::Assistant(format!(
+            "Token caps saved: output {} tokens per attempt, context window {} tokens.",
+            caps.max_output_tokens, caps.context_window
+        )));
+        Ok(())
+    }
+
+    fn set_caps_command(&mut self, rest: &str) -> Result<()> {
+        let values: Vec<&str> = rest.split_whitespace().collect();
+        let parse = |value: &str, name: &str| {
+            value.parse::<u32>().map_err(|_| {
+                Error::Invalid(format!(
+                    "{name} must be a positive integer, got `{value}`. Usage: /cap <output> [context]"
+                ))
+            })
+        };
+        let max_output_tokens = match values.first() {
+            Some(value) => parse(value, "output cap")?,
+            None => self.config.caps.max_output_tokens,
+        };
+        let context_window = match values.get(1) {
+            Some(value) => parse(value, "context cap")?,
+            None => self.config.caps.context_window,
+        };
+        if values.len() > 2 {
+            return Err(Error::Invalid(
+                "Usage: /cap <output> [context]".to_owned(),
+            ));
+        }
+        self.set_caps(ModelCaps {
+            max_output_tokens,
+            context_window,
+        })
+    }
+
     fn persist_config(&self) -> Result<()> {
         let paths = ProjectPaths::new(&self.project);
         paths.ensure_layout()?;
@@ -787,6 +918,8 @@ impl Engine {
         self.goal = None;
         self.notes.clear();
         self.latest = None;
+        self.title_started = false;
+        self.title_generation.fetch_add(1, Ordering::SeqCst);
         self.emit(ChatEvent::Assistant(
             "Started a fresh session. Describe the task you want planned.".to_owned(),
         ));
@@ -992,6 +1125,7 @@ Commands:
   /plan                 Show the latest proposal
   /models               Choose models per role, with fallbacks
   /connect              Add or update a model provider
+  /cap [output] [ctx]   Set output-token and context-window caps
   /compaction           Compact chat history (keep first 2, last 3 messages)
   /status               Show session state and active plan
   /new                  Start a new session
@@ -1000,6 +1134,132 @@ Commands:
 With one plan, plain text is treated as a change request. With several plans,
 use /changes <n> <text>. A bare plan number approves that plan."
         .to_owned()
+}
+
+/// Answer identity, capability, and smalltalk questions locally instead of
+/// asking the Manager to plan a response.
+fn direct_reply(text: &str) -> Option<String> {
+    let trimmed = text.trim().to_ascii_lowercase();
+    let normalized = trimmed
+        .trim_matches(|character: char| {
+            character.is_ascii_punctuation() || character.is_whitespace()
+        })
+        .to_owned();
+    if normalized.is_empty() {
+        return None;
+    }
+
+    let greeting = matches!(
+        normalized.as_str(),
+        "hi" | "hello" | "hey" | "yo" | "hiya" | "greetings" | "good morning"
+            | "good afternoon" | "good evening"
+    );
+    let identity = normalized.contains("who are you")
+        || normalized.contains("what are you")
+        || normalized.contains("who r u")
+        || normalized.contains("tell me about yourself")
+        || normalized.contains("what is your name")
+        || normalized.contains("what's your name")
+        || normalized.contains("what is yoshvibe")
+        || normalized.contains("what's yoshvibe")
+        || normalized.contains("what can you do")
+        || normalized.contains("what do you do")
+        || normalized.contains("how do you work")
+        || normalized.contains("how does this work");
+    let thanks = matches!(
+        normalized.as_str(),
+        "thanks" | "thank you" | "thanks!" | "thx" | "ty"
+    );
+
+    if identity {
+        return Some(
+            "I'm the Conductor of YoshVibe, a hierarchical multi-agent development framework.\n\
+             I own the conversation, the session, and repository context. When a task needs a \
+             concrete plan, I package only the relevant context and ask the Manager to propose \
+             one; nothing executes until you approve an exact plan version. Workers handle \
+             implementation (Phase 3).\n\n\
+             This was answered locally, without calling the Manager. Use /help to see commands."
+                .to_owned(),
+        );
+    }
+    let capability_question = (trimmed.contains('?')
+        || normalized.starts_with("what ")
+        || normalized.starts_with("which ")
+        || normalized.starts_with("do you ")
+        || normalized.starts_with("can you ")
+        || normalized.starts_with("could you ")
+        || normalized.starts_with("are you able"))
+        && [
+            "tool",
+            "capabilit",
+            "access",
+            "permission",
+            "command",
+            "shell",
+            "filesystem",
+            "file system",
+            "edit file",
+            "read file",
+            "what do you have",
+            "able to",
+        ]
+        .iter()
+        .any(|keyword| normalized.contains(keyword));
+    if capability_question {
+        return Some(
+            "Right now I work only through YoshVibe's built-in Conductor features:\n\
+             - reading this repository to package context (file tree and text files)\n\
+             - creating or resuming sessions and recording plans, approvals, changes, and rejections\n\
+             - configuring providers, model chains, and token caps (/connect, /models, /cap)\n\
+             - session status, plan review, and history commands\n\n\
+             I have no shell, no web access, and no file-editing tools yet. The Manager has no \
+             tools at all — it receives only the context I send. Worker execution and \
+             implementation tools arrive in Phase 3.\n\n\
+             This was answered locally, without calling the Manager."
+                .to_owned(),
+        );
+    }
+    if greeting {
+        return Some(
+            "Hello! I'm the Conductor of YoshVibe. Describe the task you want planned, or type \
+             /help for commands."
+                .to_owned(),
+        );
+    }
+    if thanks {
+        return Some("You're welcome. Send another task or /help for commands.".to_owned());
+    }
+    None
+}
+
+/// Deterministic fallback used if the Conductor title call fails.
+fn fallback_title(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let mut words: Vec<&str> = line.split_whitespace().take(6).collect();
+    if let Some(last) = words.last_mut() {
+        *last = last.trim_end_matches(['?', '!', '.', ',', ';', ':']);
+    }
+    let title = words
+        .into_iter()
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title = if title.is_empty() {
+        "New Chat".to_owned()
+    } else {
+        title
+    };
+    let mut clipped: String = title.chars().take(48).collect();
+    if title.chars().count() > 48 {
+        let trimmed = clipped.trim_end().to_owned();
+        clipped = trimmed;
+        clipped.push('…');
+    }
+    clipped
 }
 
 /// Rough token estimation (approx 4 chars per token for English).
@@ -1121,5 +1381,35 @@ mod tests {
     fn approval_words_work_for_one_plan() {
         assert_eq!(parse_review_action("yes", 1), ReviewAction::Approve(1));
         assert_eq!(parse_review_action("approve", 1), ReviewAction::Approve(1));
+    }
+
+    #[test]
+    fn identity_and_greeting_questions_are_answered_locally() {
+        let reply = direct_reply("hello who are you?").expect("identity reply");
+        assert!(reply.contains("Conductor"), "{reply}");
+        assert!(direct_reply("who are you?").is_some());
+        assert!(direct_reply("what can you do").is_some());
+        assert!(direct_reply("hello").is_some());
+        assert!(direct_reply("thanks!").is_some());
+        assert!(direct_reply("add a REST API endpoint").is_none());
+    }
+
+    #[test]
+    fn capability_questions_are_answered_locally() {
+        let reply = direct_reply("what tools do you have at your disposal?")
+            .expect("capability reply");
+        assert!(reply.contains("no shell"), "{reply}");
+        assert!(reply.contains("Manager has no tools"), "{reply}");
+        assert!(direct_reply("can you edit files?").is_some());
+        assert!(direct_reply("add a tool for parsing JSON").is_none());
+    }
+
+    #[test]
+    fn fallback_title_summarises_the_first_message() {
+        assert_eq!(
+            fallback_title("what tools do you have at your disposal?"),
+            "what tools do you have at"
+        );
+        assert_eq!(fallback_title("   "), "New Chat");
     }
 }

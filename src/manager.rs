@@ -18,6 +18,10 @@ use crate::contract::Contract;
 use crate::error::{Error, Result};
 use crate::ids::TaskId;
 use crate::model::{PlanRequest, PlanningResult};
+use crate::provider::{
+    Credentials, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, ModelCaps, ModelRef,
+    ModelRole, ProjectConfig, ProviderConfig, ProviderKind, resolve_api_key,
+};
 
 pub const DEFAULT_OLLAMA_HOST: &str = "http://127.0.0.1:11434";
 pub const DEFAULT_MANAGER_MODEL: &str = "flint-1.1:latest";
@@ -37,6 +41,10 @@ pub struct OllamaConfig {
     pub temperature: f32,
     pub num_predict: u32,
     pub num_ctx: u32,
+    /// True when `num_predict` came from a CLI flag or environment variable.
+    pub num_predict_explicit: bool,
+    /// True when `num_ctx` came from a CLI flag or environment variable.
+    pub num_ctx_explicit: bool,
 }
 
 impl Default for OllamaConfig {
@@ -48,8 +56,10 @@ impl Default for OllamaConfig {
             timeout: Duration::from_secs(600),
             max_repairs: 2,
             temperature: 0.1,
-            num_predict: 2048,
-            num_ctx: 32768,
+            num_predict: DEFAULT_MAX_OUTPUT_TOKENS,
+            num_ctx: DEFAULT_CONTEXT_WINDOW,
+            num_predict_explicit: false,
+            num_ctx_explicit: false,
         }
     }
 }
@@ -90,12 +100,25 @@ impl OllamaConfig {
         }
         if let Some(predict) = env_parse::<u32>("YVIBE_MANAGER_NUM_PREDICT") {
             config.num_predict = predict;
+            config.num_predict_explicit = true;
         }
         if let Some(num_ctx) = env_parse::<u32>("YVIBE_MANAGER_NUM_CTX") {
             config.num_ctx = num_ctx;
+            config.num_ctx_explicit = true;
         }
 
         config
+    }
+
+    /// Apply project-level token caps unless a CLI flag or environment
+    /// variable explicitly overrode them.
+    pub fn apply_caps(&mut self, caps: ModelCaps) {
+        if !self.num_predict_explicit {
+            self.num_predict = caps.max_output_tokens;
+        }
+        if !self.num_ctx_explicit {
+            self.num_ctx = caps.context_window;
+        }
     }
 }
 
@@ -305,14 +328,39 @@ impl OpenAiManager {
             Error::Manager(format!("invalid `{}` response JSON: {error}", self.label))
         })?;
 
-        parsed
-            .choices
-            .into_iter()
-            .next()
-            .map(|choice| choice.message.content)
-            .ok_or_else(|| {
-                Error::Manager(format!("`{}` returned no completion choices", self.label))
-            })
+        let choice = parsed.choices.into_iter().next().ok_or_else(|| {
+            Error::Manager(format!("`{}` returned no completion choices", self.label))
+        })?;
+
+        let finish_reason = choice.finish_reason.as_deref().unwrap_or("unknown");
+        let content = choice.message.content;
+        if content.trim().is_empty() {
+            let reasoning_chars = choice.message.reasoning.as_deref().map_or(0, str::len);
+            let hint = if finish_reason == "length" {
+                format!(
+                    " (the {}-token budget was exhausted, possibly in reasoning tokens; \
+                     raise --num-predict or YVIBE_MANAGER_NUM_PREDICT)",
+                    self.num_predict
+                )
+            } else {
+                String::new()
+            };
+            return Err(Error::Manager(format!(
+                "`{}` returned empty content for model `{}` (finish_reason={finish_reason}, \
+                 reasoning_chars={reasoning_chars}){hint}",
+                self.label, self.model
+            )));
+        }
+
+        if finish_reason == "length" {
+            return Err(Error::Manager(format!(
+                "`{}` response for model `{}` was truncated at the {}-token budget; \
+                 raise --num-predict or YVIBE_MANAGER_NUM_PREDICT",
+                self.label, self.model, self.num_predict
+            )));
+        }
+
+        Ok(content)
     }
 }
 
@@ -320,6 +368,272 @@ impl ManagerAdapter for OpenAiManager {
     fn propose(&self, request: &PlanRequest) -> Result<PlanningResult> {
         propose_with_repair(|messages| self.chat(messages), self.max_repairs, request)
     }
+}
+
+const TITLE_SYSTEM_PROMPT: &str = "You write concise chat titles. Reply with only a title of \
+at most 6 words. No quotes, no trailing punctuation, no prose, no markdown.";
+
+/// Ask the Conductor role's model chain for a short title for a chat that
+/// starts with `user_message`. This is an independent call separate from the
+/// Manager planning call.
+pub fn generate_chat_title(
+    config: &ProjectConfig,
+    options: &OllamaConfig,
+    credentials: &Credentials,
+    user_message: &str,
+) -> Result<String> {
+    let configured = config.models(ModelRole::Conductor);
+    let models: &[ModelRef] = if configured.is_empty() {
+        config.models(ModelRole::Manager)
+    } else {
+        configured
+    };
+    if models.is_empty() {
+        return Err(Error::Invalid(
+            "no Conductor model is configured; use /models to choose one".to_owned(),
+        ));
+    }
+
+    let messages = title_messages(user_message);
+    let mut failures = Vec::new();
+
+    for model in models {
+        let Some(provider) = config.provider(&model.provider) else {
+            failures.push(format!(
+                "{}/{}: unknown provider `{}`",
+                model.provider, model.model, model.provider
+            ));
+            continue;
+        };
+        let label = format!("{}/{}", provider.label, model.model);
+        let result = match provider.kind {
+            ProviderKind::Ollama => {
+                title_from_ollama(provider, &model.model, options, &messages)
+            }
+            ProviderKind::OpenAiCompatible => match resolve_api_key(provider, credentials) {
+                Some(api_key) => {
+                    title_from_openai(provider, &model.model, &api_key, options, &messages)
+                }
+                None => Err(Error::Manager(
+                    "no API key; connect it with /connect".to_owned(),
+                )),
+            },
+        };
+        match result {
+            Ok(raw) => {
+                if let Some(title) = clean_title(&raw) {
+                    return Ok(title);
+                }
+                failures.push(format!("{label}: empty title"));
+            }
+            Err(error) => failures.push(format!("{label}: {error}")),
+        }
+    }
+
+    Err(Error::Manager(format!(
+        "every Conductor model failed to write a title:\n- {}",
+        failures.join("\n- ")
+    )))
+}
+
+fn title_messages(user_message: &str) -> Vec<ChatMessage> {
+    let excerpt = truncate_for_error(user_message.trim(), 4000);
+    vec![
+        ChatMessage {
+            role: "system",
+            content: TITLE_SYSTEM_PROMPT.to_owned(),
+        },
+        ChatMessage {
+            role: "user",
+            content: format!(
+                "Create a short title for a chat that starts with this user message:\n{excerpt}"
+            ),
+        },
+    ]
+}
+
+#[derive(Serialize)]
+struct TitleOpenAiRequest<'a> {
+    model: &'a str,
+    messages: &'a [ChatMessage],
+    stream: bool,
+    temperature: f32,
+    max_tokens: u32,
+}
+
+#[derive(Serialize)]
+struct TitleOllamaRequest<'a> {
+    model: &'a str,
+    messages: &'a [ChatMessage],
+    stream: bool,
+    think: bool,
+    options: TitleOllamaOptions,
+}
+
+#[derive(Serialize)]
+struct TitleOllamaOptions {
+    temperature: f32,
+    num_predict: u32,
+}
+
+fn title_client(options: &OllamaConfig) -> Result<reqwest::blocking::Client> {
+    let timeout = options.timeout.min(Duration::from_secs(120));
+    reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|error| Error::Manager(format!("could not build HTTP client: {error}")))
+}
+
+fn title_from_openai(
+    provider: &ProviderConfig,
+    model: &str,
+    api_key: &str,
+    options: &OllamaConfig,
+    messages: &[ChatMessage],
+) -> Result<String> {
+    let client = title_client(options)?;
+    let request = TitleOpenAiRequest {
+        model,
+        messages,
+        stream: false,
+        temperature: 0.3,
+        max_tokens: options.num_predict.clamp(64, 2048),
+    };
+    let url = format!("{}/chat/completions", normalize_host(&provider.base_url));
+    let body = serde_json::to_vec(&request)?;
+    let response = client
+        .post(&url)
+        .header(CONTENT_TYPE, "application/json")
+        .header(AUTHORIZATION, format!("Bearer {api_key}"))
+        .body(body)
+        .send()
+        .map_err(|error| {
+            Error::Manager(format!(
+                "could not reach `{}` at {url} for model `{model}`: {error}",
+                provider.label
+            ))
+        })?;
+    let status = response.status();
+    let text = response.text().map_err(|error| {
+        Error::Manager(format!("could not read `{}` response: {error}", provider.label))
+    })?;
+    if !status.is_success() {
+        return Err(Error::Manager(format!(
+            "`{}` returned HTTP {status} for model `{model}`: {}",
+            provider.label,
+            truncate_for_error(&text, 500)
+        )));
+    }
+    let parsed: OpenAiResponse = serde_json::from_str(&text).map_err(|error| {
+        Error::Manager(format!(
+            "invalid `{}` response JSON: {error}",
+            provider.label
+        ))
+    })?;
+    let choice = parsed.choices.into_iter().next().ok_or_else(|| {
+        Error::Manager(format!("`{}` returned no completion choices", provider.label))
+    })?;
+    let content = choice.message.content;
+    if content.trim().is_empty() {
+        return Err(Error::Manager(format!(
+            "empty title content (finish_reason={})",
+            choice.finish_reason.as_deref().unwrap_or("unknown")
+        )));
+    }
+    Ok(content)
+}
+
+fn title_from_ollama(
+    provider: &ProviderConfig,
+    model: &str,
+    options: &OllamaConfig,
+    messages: &[ChatMessage],
+) -> Result<String> {
+    let client = title_client(options)?;
+    let request = TitleOllamaRequest {
+        model,
+        messages,
+        stream: false,
+        think: false,
+        options: TitleOllamaOptions {
+            temperature: 0.3,
+            num_predict: 128,
+        },
+    };
+    let url = format!("{}/api/chat", normalize_host(&provider.base_url));
+    let body = serde_json::to_vec(&request)?;
+    let response = client
+        .post(&url)
+        .header(CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .map_err(|error| {
+            Error::Manager(format!(
+                "could not reach Ollama at {url} for model `{model}`: {error}"
+            ))
+        })?;
+    let status = response.status();
+    let text = response
+        .text()
+        .map_err(|error| Error::Manager(format!("could not read Ollama response: {error}")))?;
+    if !status.is_success() {
+        return Err(Error::Manager(format!(
+            "Ollama returned HTTP {status}: {}",
+            truncate_for_error(&text, 500)
+        )));
+    }
+    let parsed: ChatResponse = serde_json::from_str(&text)
+        .map_err(|error| Error::Manager(format!("invalid Ollama response JSON: {error}")))?;
+    if parsed.message.content.trim().is_empty() {
+        return Err(Error::Manager("empty title content".to_owned()));
+    }
+    Ok(parsed.message.content)
+}
+
+fn clean_title(raw: &str) -> Option<String> {
+    let mut candidate = raw.trim();
+    if candidate.is_empty() {
+        return None;
+    }
+    let json_title = if candidate.starts_with('{') {
+        serde_json::from_str::<Value>(candidate)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+    } else {
+        None
+    };
+    if let Some(title) = &json_title {
+        candidate = title.trim();
+    }
+    let line = candidate
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let mut title = line
+        .trim_matches(|character: char| matches!(character, '"' | '\'' | '`' | '*' | '#'))
+        .trim();
+    if title
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("title:"))
+    {
+        title = title[6..].trim();
+    }
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        return None;
+    }
+    let mut clipped: String = title.chars().take(60).collect();
+    if title.chars().count() > 60 {
+        let trimmed = clipped.trim_end().to_owned();
+        clipped = trimmed;
+        clipped.push('…');
+    }
+    Some(clipped)
 }
 
 /// Configuration for an OpenAI-compatible endpoint.
@@ -390,6 +704,8 @@ impl ModelRouter {
                         temperature: options.temperature,
                         num_predict: options.num_predict,
                         num_ctx: options.num_ctx,
+                        num_predict_explicit: options.num_predict_explicit,
+                        num_ctx_explicit: options.num_ctx_explicit,
                     })?)
                 }
                 crate::provider::ProviderKind::OpenAiCompatible => {
@@ -538,12 +854,16 @@ struct OpenAiResponse {
 #[derive(Deserialize)]
 struct OpenAiChoice {
     message: OpenAiMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct OpenAiMessage {
     #[serde(default)]
     content: String,
+    #[serde(default, alias = "reasoning_content")]
+    reasoning: Option<String>,
 }
 
 #[derive(Deserialize)]

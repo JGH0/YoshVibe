@@ -22,6 +22,11 @@ use crate::project::ProjectPaths;
 /// Version of the on-disk `.yvibe/config.json` shape.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
+/// Default maximum tokens generated per Manager attempt.
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
+/// Default model context window in tokens.
+pub const DEFAULT_CONTEXT_WINDOW: u32 = 32768;
+
 /// Wire protocol used by a provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -160,6 +165,25 @@ impl RoleModels {
     }
 }
 
+/// Token caps applied to model calls for this project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCaps {
+    /// Maximum tokens generated per Manager attempt (includes reasoning tokens).
+    pub max_output_tokens: u32,
+    /// Model context window in tokens.
+    pub context_window: u32,
+}
+
+impl Default for ModelCaps {
+    fn default() -> Self {
+        Self {
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            context_window: DEFAULT_CONTEXT_WINDOW,
+        }
+    }
+}
+
 /// Shareable project configuration from `.yvibe/config.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -167,6 +191,8 @@ pub struct ProjectConfig {
     pub schema_version: u32,
     pub providers: Vec<ProviderConfig>,
     pub roles: RoleModels,
+    #[serde(default)]
+    pub caps: ModelCaps,
 }
 
 impl ProjectConfig {
@@ -186,6 +212,7 @@ impl ProjectConfig {
                 manager: vec![ModelRef::new("ollama-local", model)],
                 worker: Vec::new(),
             },
+            caps: ModelCaps::default(),
         }
     }
 
@@ -269,6 +296,23 @@ impl ProjectConfig {
             }
         }
 
+        if self.caps.max_output_tokens == 0 {
+            return Err(Error::Invalid(
+                "max_output_tokens must be greater than zero".to_owned(),
+            ));
+        }
+        if self.caps.context_window == 0 {
+            return Err(Error::Invalid(
+                "context_window must be greater than zero".to_owned(),
+            ));
+        }
+        if self.caps.max_output_tokens > self.caps.context_window {
+            return Err(Error::Invalid(format!(
+                "max_output_tokens ({}) cannot exceed context_window ({})",
+                self.caps.max_output_tokens, self.caps.context_window
+            )));
+        }
+
         for role in [ModelRole::Conductor, ModelRole::Manager, ModelRole::Worker] {
             let mut seen = HashSet::new();
             for model in self.roles.get(role) {
@@ -321,6 +365,16 @@ impl ProjectConfig {
 
     pub fn set_models(&mut self, role: ModelRole, models: Vec<ModelRef>) {
         self.roles.set(role, models);
+    }
+
+    pub fn set_caps(&mut self, caps: ModelCaps) -> Result<()> {
+        let previous = self.caps;
+        self.caps = caps;
+        if let Err(error) = self.validate() {
+            self.caps = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Apply explicit command-line Ollama overrides in memory.
@@ -731,6 +785,37 @@ mod tests {
         assert_eq!(loaded, config);
         assert!(paths.config_path().exists());
         assert!(paths.config_path().ends_with(".yvibe/config.json"));
+    }
+
+    #[test]
+    fn caps_default_and_are_validated() {
+        let config = ProjectConfig::default_for("flint", "127.0.0.1:11434");
+        assert_eq!(config.caps.max_output_tokens, 8192);
+        assert_eq!(config.caps.context_window, 32768);
+
+        let mut config = config;
+        assert!(config
+            .set_caps(ModelCaps {
+                max_output_tokens: 0,
+                context_window: 32768,
+            })
+            .is_err());
+        assert!(config
+            .set_caps(ModelCaps {
+                max_output_tokens: 40000,
+                context_window: 32768,
+            })
+            .is_err());
+        assert_eq!(config.caps, ModelCaps::default());
+
+        config
+            .set_caps(ModelCaps {
+                max_output_tokens: 16384,
+                context_window: 65536,
+            })
+            .unwrap();
+        assert_eq!(config.caps.max_output_tokens, 16384);
+        assert_eq!(config.caps.context_window, 65536);
     }
 
     #[test]

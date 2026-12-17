@@ -26,8 +26,8 @@ use crate::manager::OllamaConfig;
 use crate::model::{ChatMessage as ModelChatMessage, Role as ModelMessageRole};
 use crate::project::ProjectPaths;
 use crate::provider::{
-    Credentials, ModelRef, ModelRole, PROVIDER_TEMPLATES, ProjectConfig, ProviderConfig,
-    ProviderKind, valid_id,
+    Credentials, ModelCaps, ModelRef, ModelRole, PROVIDER_TEMPLATES, ProjectConfig,
+    ProviderConfig, ProviderKind, valid_id,
 };
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -71,38 +71,119 @@ pub fn run_chat(options: ChatOptions) -> Result<()> {
         ));
     }
 
-    let paths = ProjectPaths::new(&options.project);
-    let (mut config, _) =
-        ProjectConfig::load_or_default(&paths, &options.manager.model, &options.manager.host)?;
-    config.apply_ollama_overrides(
-        options.model_override.as_deref(),
-        options.host_override.as_deref(),
-    );
+    let ChatOptions {
+        project,
+        session,
+        context_paths,
+        constraints,
+        mut manager,
+        model_override,
+        host_override,
+    } = options;
+    let paths = ProjectPaths::new(&project);
+    let (mut config, _) = ProjectConfig::load_or_default(&paths, &manager.model, &manager.host)?;
+    config.apply_ollama_overrides(model_override.as_deref(), host_override.as_deref());
     config.validate()?;
+    manager.apply_caps(config.caps);
 
     let credentials = Credentials::load().unwrap_or_default();
 
-    let session_for_engine = options.session.clone();
+    let session_for_engine = session.clone();
     let (commands, events) = spawn_engine(EngineConfig {
-        project: options.project,
+        project,
         config: config.clone(),
         credentials,
-        options: options.manager,
+        options: manager,
         session: session_for_engine,
-        context_paths: options.context_paths,
-        constraints: options.constraints,
+        context_paths,
+        constraints,
     })?;
 
     let mut terminal = ratatui::init();
-    let result = ChatApp::new(commands, config, options.session).run(&mut terminal, events);
+    let result = ChatApp::new(commands, config, session).run(&mut terminal, events);
     ratatui::restore();
     result
 }
+
+struct CommandSpec {
+    name: &'static str,
+    description: &'static str,
+    takes_args: bool,
+}
+
+const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "/help",
+        description: "Show available commands",
+        takes_args: false,
+    },
+    CommandSpec {
+        name: "/cap",
+        description: "Set output-token and context-window caps",
+        takes_args: false,
+    },
+    CommandSpec {
+        name: "/models",
+        description: "Choose models per role, with fallbacks",
+        takes_args: false,
+    },
+    CommandSpec {
+        name: "/connect",
+        description: "Add or update a model provider",
+        takes_args: false,
+    },
+    CommandSpec {
+        name: "/new",
+        description: "Start a new session",
+        takes_args: false,
+    },
+    CommandSpec {
+        name: "/plan",
+        description: "Show the latest plan proposal",
+        takes_args: false,
+    },
+    CommandSpec {
+        name: "/approve",
+        description: "Approve plan n (or the only plan)",
+        takes_args: true,
+    },
+    CommandSpec {
+        name: "/changes",
+        description: "Ask the Manager to revise a plan",
+        takes_args: true,
+    },
+    CommandSpec {
+        name: "/reject",
+        description: "Reject a proposed plan",
+        takes_args: true,
+    },
+    CommandSpec {
+        name: "/retry",
+        description: "Ask the Manager again",
+        takes_args: false,
+    },
+    CommandSpec {
+        name: "/compaction",
+        description: "Compact chat history (keep first 2, last 3)",
+        takes_args: false,
+    },
+    CommandSpec {
+        name: "/status",
+        description: "Show session state, active plan, and caps",
+        takes_args: false,
+    },
+    CommandSpec {
+        name: "/quit",
+        description: "Exit YoshVibe",
+        takes_args: false,
+    },
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     User,
     Assistant,
+    Status,
     System,
     Error,
 }
@@ -112,6 +193,7 @@ impl Role {
         match self {
             Self::User => "you",
             Self::Assistant => "yvibe",
+            Self::Status => "status",
             Self::System => "system",
             Self::Error => "error",
         }
@@ -121,6 +203,7 @@ impl Role {
         let colour = match self {
             Self::User => Color::Cyan,
             Self::Assistant => Color::Green,
+            Self::Status => Color::Cyan,
             Self::System => Color::Yellow,
             Self::Error => Color::Red,
         };
@@ -129,6 +212,7 @@ impl Role {
 
     fn body_style(self) -> Style {
         match self {
+            Self::Status => Style::default().fg(Color::Gray),
             Self::System => Style::default().fg(Color::Yellow),
             Self::Error => Style::default().fg(Color::LightRed),
             _ => Style::default(),
@@ -140,7 +224,7 @@ impl Role {
         match self {
             Self::User => ModelMessageRole::User,
             Self::Assistant => ModelMessageRole::Assistant,
-            Self::System => ModelMessageRole::System,
+            Self::Status | Self::System => ModelMessageRole::System,
             Self::Error => ModelMessageRole::User, // Error messages shown as user for storage
         }
     }
@@ -269,6 +353,14 @@ struct ChatApp {
     context_window: u32,
     /// Show right context panel
     show_context_panel: bool,
+    /// Current activity shown next to the spinner while busy.
+    current_activity: Option<String>,
+    /// Highlighted slash-command suggestion.
+    suggestion_index: usize,
+    /// True after Esc dismisses the suggestion popup until the input changes.
+    suggestions_dismissed: bool,
+    /// Title generated before a chat session file exists.
+    pending_title: Option<String>,
 }
 
 impl ChatApp {
@@ -285,7 +377,7 @@ impl ChatApp {
         });
 
         let mut token_usage = BTreeMap::new();
-        let context_window = 32768; // Default, will be updated from config
+        let context_window = config.caps.context_window;
         if let Some(s) = &chat_session {
             for (role, usage) in &s.token_usage.by_role {
                 let provider_role = match *role {
@@ -309,7 +401,8 @@ impl ChatApp {
                 ChatMessage::new(
                     Role::System,
                     "Dry-run planning only. /models picks models per role, /connect adds a \
-                     provider, /compaction compacts history, and /help lists all commands.",
+                     provider, /cap sets token caps, /compaction compacts history, and /help \
+                     lists all commands.",
                 ),
             ],
             input: Input::default(),
@@ -333,6 +426,10 @@ impl ChatApp {
             project_root,
             context_window,
             show_context_panel: true,
+            current_activity: None,
+            suggestion_index: 0,
+            suggestions_dismissed: false,
+            pending_title: None,
         }
     }
 
@@ -393,10 +490,14 @@ impl ChatApp {
                 if !resumed {
                     // New session created - initialize chat session
                     if let Some(root) = &self.project_root {
+                        let title = self
+                            .pending_title
+                            .take()
+                            .unwrap_or_else(|| "New Chat".to_owned());
                         self.chat_session = Some(ChatSession::new(
                             SessionId::from_string(id),
                             root.clone(),
-                            "New Chat".to_owned(),
+                            title,
                         ));
                     }
                 } else if self.chat_session.is_none() {
@@ -412,21 +513,43 @@ impl ChatApp {
                 self.messages.push(ChatMessage::new(Role::Assistant, text));
                 self.follow = true;
             }
+            ChatEvent::Status(text) => {
+                self.current_activity = Some(text.clone());
+                self.messages.push(ChatMessage::new(Role::Status, text));
+                self.follow = true;
+            }
+            ChatEvent::Title(title) => {
+                if let Some(session) = &mut self.chat_session {
+                    session.title = title;
+                    if let Some(root) = &self.project_root {
+                        let _ = session.save(root);
+                    }
+                } else if title == "New Chat" {
+                    self.pending_title = None;
+                } else {
+                    self.pending_title = Some(title);
+                }
+            }
             ChatEvent::Busy(busy) => {
                 self.busy = busy;
                 if busy {
                     self.follow = true;
+                } else {
+                    self.current_activity = None;
                 }
             }
             ChatEvent::Meta { state, active_plan } => {
                 if state == "WAITING_FOR_TASK" {
                     self.session = None;
                     self.session_dir = None;
+                    self.chat_session = None;
+                    self.pending_title = None;
                 }
                 self.state = state;
                 self.active_plan = active_plan;
             }
             ChatEvent::Config(config) => {
+                self.context_window = config.caps.context_window;
                 self.config = config.clone();
                 if let Some(Overlay::Models(models)) = &mut self.overlay {
                     models.on_config(config);
@@ -449,6 +572,7 @@ impl ChatApp {
                 }
             }
             ChatEvent::Error(text) => {
+                self.current_activity = None;
                 self.messages.push(ChatMessage::new(Role::Error, text));
                 self.follow = true;
             }
@@ -543,21 +667,54 @@ impl ChatApp {
             return;
         }
 
+        let suggestions = self.matching_commands();
+        let popup = !suggestions.is_empty();
+
         match key.code {
-            KeyCode::Enter => self.submit(),
-            KeyCode::Esc => {
-                if !self.busy {
-                    self.input = Input::default();
+            KeyCode::Enter => {
+                if popup {
+                    let spec = suggestions[self.suggestion_index.min(suggestions.len() - 1)];
+                    let current = self.input.text();
+                    if current.trim() == spec.name {
+                        self.submit();
+                    } else if spec.takes_args {
+                        self.set_input(&format!("{} ", spec.name));
+                        self.suggestions_dismissed = true;
+                    } else {
+                        self.set_input(spec.name);
+                        self.submit();
+                    }
+                } else {
+                    self.submit();
                 }
+            }
+            KeyCode::Esc => {
+                if popup {
+                    self.suggestions_dismissed = true;
+                } else if !self.busy {
+                    self.input = Input::default();
+                    self.reset_suggestions();
+                }
+            }
+            KeyCode::Tab if popup => {
+                let spec = suggestions[self.suggestion_index.min(suggestions.len() - 1)];
+                if spec.takes_args {
+                    self.set_input(&format!("{} ", spec.name));
+                } else {
+                    self.set_input(spec.name);
+                }
+                self.suggestions_dismissed = true;
             }
             KeyCode::Backspace => {
                 if !self.busy {
                     self.input.backspace();
+                    self.reset_suggestions();
                 }
             }
             KeyCode::Delete => {
                 if !self.busy {
                     self.input.delete();
+                    self.reset_suggestions();
                 }
             }
             KeyCode::Left => {
@@ -580,8 +737,20 @@ impl ChatApp {
                     self.input.end();
                 }
             }
-            KeyCode::Up => self.scroll_up(1),
-            KeyCode::Down => self.scroll_down(1),
+            KeyCode::Up => {
+                if popup {
+                    self.suggestion_index = self.suggestion_index.saturating_sub(1);
+                } else {
+                    self.scroll_up(1);
+                }
+            }
+            KeyCode::Down => {
+                if popup {
+                    self.suggestion_index = (self.suggestion_index + 1).min(suggestions.len() - 1);
+                } else {
+                    self.scroll_down(1);
+                }
+            }
             KeyCode::PageUp => self.scroll_up(self.viewport.max(1)),
             KeyCode::PageDown => self.scroll_down(self.viewport.max(1)),
             KeyCode::Char(character)
@@ -590,9 +759,35 @@ impl ChatApp {
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
                 self.input.insert_char(character);
+                self.reset_suggestions();
             }
             _ => {}
         }
+    }
+
+    fn matching_commands(&self) -> Vec<&'static CommandSpec> {
+        if self.busy || self.suggestions_dismissed {
+            return Vec::new();
+        }
+        let text = self.input.text();
+        if !text.starts_with('/') || text.chars().any(char::is_whitespace) {
+            return Vec::new();
+        }
+        COMMANDS
+            .iter()
+            .filter(|command| command.name.starts_with(text.as_str()))
+            .collect()
+    }
+
+    fn reset_suggestions(&mut self) {
+        self.suggestion_index = 0;
+        self.suggestions_dismissed = false;
+    }
+
+    fn set_input(&mut self, text: &str) {
+        self.input = Input::default();
+        self.input.insert_str(text);
+        self.reset_suggestions();
     }
 
     fn scroll_up(&mut self, amount: usize) {
@@ -643,6 +838,11 @@ impl ChatApp {
             return;
         }
 
+        if trimmed == "/cap" {
+            self.overlay = Some(Overlay::Caps(CapsOverlay::new(self.config.caps)));
+            return;
+        }
+
         if self.commands.send(ChatCommand::Submit(text)).is_err() {
             self.engine_alive = false;
             self.messages.push(ChatMessage::new(
@@ -655,6 +855,13 @@ impl ChatApp {
     fn render(&mut self, frame: &mut Frame) {
         self.spinner = (self.spinner + 1) % SPINNER.len();
 
+        let suggestions = self.matching_commands();
+        let popup_height = if suggestions.is_empty() {
+            0
+        } else {
+            suggestions.len().min(6) as u16 + 2
+        };
+
         let area = frame.area();
         let main_width = if self.show_context_panel && area.width > 80 {
             (area.width * 4) / 5
@@ -665,20 +872,31 @@ impl ChatApp {
         let chunks =
             Layout::horizontal([Constraint::Length(main_width), Constraint::Min(20)]).split(area);
 
-        let main_chunks = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(1),
+        let mut constraints = vec![Constraint::Length(1), Constraint::Min(1)];
+        if popup_height > 0 {
+            constraints.push(Constraint::Length(popup_height));
+        }
+        constraints.extend([
             Constraint::Length(1),
             Constraint::Length(3),
             Constraint::Length(1),
-        ])
-        .split(chunks[0]);
+        ]);
+        let main_chunks = Layout::vertical(constraints).split(chunks[0]);
 
-        self.render_header(frame, main_chunks[0]);
-        self.render_history(frame, main_chunks[1]);
-        self.render_status(frame, main_chunks[2]);
-        self.render_input(frame, main_chunks[3]);
-        self.render_footer(frame, main_chunks[4]);
+        let mut row = 0;
+        self.render_header(frame, main_chunks[row]);
+        row += 1;
+        self.render_history(frame, main_chunks[row]);
+        row += 1;
+        if popup_height > 0 {
+            self.render_suggestions(frame, main_chunks[row], &suggestions);
+            row += 1;
+        }
+        self.render_status(frame, main_chunks[row]);
+        row += 1;
+        self.render_input(frame, main_chunks[row]);
+        row += 1;
+        self.render_footer(frame, main_chunks[row]);
 
         if self.show_context_panel && area.width > 80 {
             self.render_context_panel(frame, chunks[1]);
@@ -687,10 +905,65 @@ impl ChatApp {
         self.render_overlay(frame);
     }
 
+    fn render_suggestions(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        suggestions: &[&'static CommandSpec],
+    ) {
+        if area.height < 3 || area.width < 12 {
+            return;
+        }
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray))
+            .title(Span::styled(
+                " Commands ",
+                Style::default().fg(Color::DarkGray),
+            ));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+
+        let rows = inner.height as usize;
+        let selected = self.suggestion_index.min(suggestions.len() - 1);
+        let start = window_start(selected, suggestions.len(), rows);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (offset, command) in suggestions.iter().skip(start).take(rows).enumerate() {
+            let index = start + offset;
+            let highlighted = index == selected;
+            let name_style = if highlighted {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if highlighted { "› " } else { "  " },
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(format!("{:<12}", command.name), name_style),
+                Span::styled(
+                    clip(
+                        command.description,
+                        inner.width.saturating_sub(14) as usize,
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+
     fn handle_overlay_key(&mut self, key: KeyEvent) {
         let send = match self.overlay.as_mut() {
             Some(Overlay::Models(models)) => models.on_key(key),
             Some(Overlay::Connect(connect)) => connect.on_key(key),
+            Some(Overlay::Caps(caps)) => caps.on_key(key),
             None => OverlayAction::None,
         };
 
@@ -725,6 +998,7 @@ impl ChatApp {
         match overlay {
             Overlay::Models(models) => models.render(frame, area),
             Overlay::Connect(connect) => connect.render(frame, area),
+            Overlay::Caps(caps) => caps.render(frame, area),
         }
     }
 
@@ -797,8 +1071,12 @@ impl ChatApp {
         let mut spans = Vec::new();
 
         if self.busy {
+            let activity = self
+                .current_activity
+                .as_deref()
+                .unwrap_or("Manager is thinking…");
             spans.push(Span::styled(
-                format!("{} Manager is thinking…", SPINNER[self.spinner]),
+                format!("{} {activity}", SPINNER[self.spinner]),
                 Style::default().fg(Color::Yellow),
             ));
         } else {
@@ -979,10 +1257,15 @@ impl ChatApp {
         let mut lines: Vec<Line> = Vec::new();
 
         // Title
-        if let Some(session) = &self.chat_session {
+        if let Some(title) = self
+            .chat_session
+            .as_ref()
+            .map(|session| session.title.clone())
+            .or_else(|| self.pending_title.clone())
+        {
             lines.push(Line::from(vec![
                 Span::styled("Title: ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw(&session.title),
+                Span::raw(title),
             ]));
             lines.push(Line::default());
         } else if let Some(sess) = &self.session {
@@ -1113,6 +1396,7 @@ impl ChatApp {
 enum Overlay {
     Models(ModelsOverlay),
     Connect(ConnectOverlay),
+    Caps(CapsOverlay),
 }
 
 enum OverlayAction {
@@ -1832,6 +2116,133 @@ impl ConnectOverlay {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapsField {
+    Output,
+    Context,
+}
+
+struct CapsOverlay {
+    output: Input,
+    context: Input,
+    focus: CapsField,
+    error: Option<String>,
+}
+
+impl CapsOverlay {
+    fn new(caps: ModelCaps) -> Self {
+        let mut output = Input::default();
+        output.insert_str(&caps.max_output_tokens.to_string());
+        let mut context = Input::default();
+        context.insert_str(&caps.context_window.to_string());
+        Self {
+            output,
+            context,
+            focus: CapsField::Output,
+            error: None,
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> OverlayAction {
+        match key.code {
+            KeyCode::Esc => return OverlayAction::Close,
+            KeyCode::Tab | KeyCode::Up | KeyCode::Down => {
+                self.focus = match self.focus {
+                    CapsField::Output => CapsField::Context,
+                    CapsField::Context => CapsField::Output,
+                };
+                self.error = None;
+                return OverlayAction::None;
+            }
+            KeyCode::Enter => return self.submit(),
+            _ => {}
+        }
+
+        let input = match self.focus {
+            CapsField::Output => &mut self.output,
+            CapsField::Context => &mut self.context,
+        };
+        if edit_input(input, key) {
+            self.error = None;
+        }
+        OverlayAction::None
+    }
+
+    fn submit(&mut self) -> OverlayAction {
+        let max_output_tokens = match self.output.text().trim().parse::<u32>() {
+            Ok(value) if value > 0 => value,
+            _ => {
+                self.error = Some("Output cap must be a positive integer.".to_owned());
+                self.focus = CapsField::Output;
+                return OverlayAction::None;
+            }
+        };
+        let context_window = match self.context.text().trim().parse::<u32>() {
+            Ok(value) if value > 0 => value,
+            _ => {
+                self.error = Some("Context cap must be a positive integer.".to_owned());
+                self.focus = CapsField::Context;
+                return OverlayAction::None;
+            }
+        };
+        if max_output_tokens > context_window {
+            self.error = Some(format!(
+                "Output cap ({max_output_tokens}) cannot exceed the context cap ({context_window})."
+            ));
+            self.focus = CapsField::Output;
+            return OverlayAction::None;
+        }
+
+        OverlayAction::SendClose(ChatCommand::SetCaps {
+            max_output_tokens,
+            context_window,
+        })
+    }
+
+    fn render(&self, frame: &mut Frame, area: Rect) {
+        let block = modal_block("Token caps");
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let mut lines: Vec<Line<'static>> = vec![
+            Line::from(Span::styled(
+                "Maximum tokens the model may generate per attempt (includes reasoning tokens), \
+                 and the model context window.",
+                Style::default().fg(Color::Gray),
+            )),
+            Line::default(),
+            field_line(
+                "Output cap",
+                &self.output,
+                false,
+                self.focus == CapsField::Output,
+            ),
+            Line::default(),
+            field_line(
+                "Context cap",
+                &self.context,
+                false,
+                self.focus == CapsField::Context,
+            ),
+            Line::default(),
+            Line::from(Span::styled(
+                "Tab switch · Enter save · Esc cancel · saved to .yvibe/config.json",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+
+        if let Some(error) = &self.error {
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                error.clone(),
+                Style::default().fg(Color::Red),
+            )));
+        }
+
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    }
+}
+
 fn edit_input(input: &mut Input, key: KeyEvent) -> bool {
     match key.code {
         KeyCode::Backspace => {
@@ -2099,6 +2510,45 @@ mod tests {
 
         overlay.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(overlay.step, ConnectStep::ApiKey);
+    }
+
+    #[test]
+    fn slash_commands_filter_as_you_type() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = ChatApp::new(tx, default_config(), None);
+        app.set_input("/c");
+        let names: Vec<&str> = app
+            .matching_commands()
+            .iter()
+            .map(|command| command.name)
+            .collect();
+        assert_eq!(names, vec!["/cap", "/connect", "/changes", "/compaction"]);
+
+        app.set_input("/cap 8192");
+        assert!(app.matching_commands().is_empty());
+        app.set_input("hello");
+        assert!(app.matching_commands().is_empty());
+    }
+
+    #[test]
+    fn caps_overlay_validates_and_sends_caps() {
+        let mut overlay = CapsOverlay::new(ModelCaps::default());
+        overlay.output = Input::default();
+        overlay.output.insert_str("16384");
+        overlay.context = Input::default();
+        overlay.context.insert_str("4096");
+        assert!(matches!(overlay.submit(), OverlayAction::None));
+        assert!(overlay.error.is_some());
+
+        overlay.context = Input::default();
+        overlay.context.insert_str("65536");
+        assert!(matches!(
+            overlay.submit(),
+            OverlayAction::SendClose(ChatCommand::SetCaps {
+                max_output_tokens: 16384,
+                context_window: 65536,
+            })
+        ));
     }
 
     #[test]

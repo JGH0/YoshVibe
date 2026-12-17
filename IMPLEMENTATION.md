@@ -83,9 +83,16 @@ returns an unusable result.
 keeping the first N and last M messages (default: first 2, last 3). The
 compacted session is saved to `.yvibe/chats/<session-id>.json`.
 
-The default Ollama output cap is 2048 tokens per attempt to keep local CPU
-models responsive; override with `--num-predict` or
-`YVIBE_MANAGER_NUM_PREDICT`.
+The default output cap is 8192 tokens per attempt. Reasoning models such as
+Flint can spend a large part of that budget on reasoning before emitting the
+JSON answer; override with `/cap` in chat (persisted to `.yvibe/config.json`
+under `caps`), or with `--num-predict` / `YVIBE_MANAGER_NUM_PREDICT`.
+
+Typing `/` in the message box opens a command autocomplete popup: Up/Down select,
+Tab completes, Enter runs or completes, and Esc dismisses. Simple identity and
+greeting questions are answered locally by the Conductor without calling the
+Manager. While work is in flight, the chat shows activity lines such as
+"asking manager for a concrete plan…".
 
 Configuration is via `.yvibe/config.json`, `OLLAMA_HOST`/`YVIBE_OLLAMA_HOST`,
 `YVIBE_MANAGER_MODEL`, and the other `YVIBE_MANAGER_*` variables listed in

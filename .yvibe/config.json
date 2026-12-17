@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "providers": [
+    {
+      "id": "ollama-local",
+      "label": "Ollama (local)",
+      "kind": "ollama",
+      "base_url": "http://127.0.0.1:11434"
+    },
+    {
+      "id": "rec",
+      "label": "Custom OpenAI-compatible",
+      "kind": "open_ai_compatible",
+      "base_url": "http://127.0.0.1:11500/v1"
+    }
+  ],
+  "roles": {
+    "conductor": [
+      {
+        "provider": "rec",
+        "model": "flint"
+      }
+    ],
+    "manager": [
+      {
+        "provider": "rec",
+        "model": "flint"
+      }
+    ],
+    "worker": [
+      {
+        "provider": "rec",
+        "model": "flint"
+      }
+    ]
+  },
+  "caps": {
+    "max_output_tokens": 81920,
+    "context_window": 327680
+  }
+}

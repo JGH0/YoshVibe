@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "id": "sess-77d6caec-1655-40f0-9149-90b10024e7f3",
+  "created_at": 1797514584,
+  "updated_at": 1797514584,
+  "title": "New Chat",
+  "project_root": "/Users/jgh/pgh/YoshVibe",
+  "messages": [],
+  "token_usage": {
+    "by_role": {
+      "assistant": {
+        "input_tokens": 2944,
+        "output_tokens": 95,
+        "cost_usd": 0.0,
+        "call_count": 1
+      }
+    },
+    "total_input": 0,
+    "total_output": 0,
+    "total_cost_usd": 0.0
+  },
+  "compacted_at": null
+}

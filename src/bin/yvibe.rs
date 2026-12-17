@@ -96,10 +96,12 @@ fn cmd_chat(rest: &[String]) -> yvibe::Result<ExitCode> {
             "--num-ctx" => {
                 let value = next_value(&mut iter, "--num-ctx")?;
                 config.num_ctx = parse_number(&value, "--num-ctx")?;
+                config.num_ctx_explicit = true;
             }
             "--num-predict" => {
                 let value = next_value(&mut iter, "--num-predict")?;
                 config.num_predict = parse_number(&value, "--num-predict")?;
+                config.num_predict_explicit = true;
             }
             "--think" => config.think = true,
             "--no-think" => config.think = false,
@@ -234,15 +236,18 @@ fn cmd_plan(rest: &[String]) -> yvibe::Result<ExitCode> {
     }
     if let Some(num_ctx) = args.num_ctx {
         config.num_ctx = num_ctx;
+        config.num_ctx_explicit = true;
     }
     if let Some(num_predict) = args.num_predict {
         config.num_predict = num_predict;
+        config.num_predict_explicit = true;
     }
 
     let paths = ProjectPaths::new(&project);
     let (mut model_config, _) =
         ProjectConfig::load_or_default(&paths, &config.model, &config.host)?;
     model_config.apply_ollama_overrides(args.model.as_deref(), args.host.as_deref());
+    config.apply_caps(model_config.caps);
     let credentials = Credentials::load().unwrap_or_default();
     let manager =
         ModelRouter::from_config(&model_config, ModelRole::Manager, &config, &credentials)?;
@@ -494,7 +499,7 @@ chat / plan options:
   --think / --no-think enable or disable model thinking (default: off)
   --timeout SECS       request timeout (default: 600)
   --num-ctx N          model context window (default: 32768)
-  --num-predict N      maximum generated tokens per attempt (default: 2048)
+  --num-predict N      maximum generated tokens per attempt (default: 8192)
 
 chat-only options:
   --session ID         resume an existing session
@@ -533,7 +538,7 @@ Options:
   --think / --no-think enable or disable model thinking (default: off)
   --timeout SECS       request timeout (default: 600)
   --num-ctx N          model context window (default: 32768)
-  --num-predict N      maximum generated tokens per attempt (default: 2048)
+  --num-predict N      maximum generated tokens per attempt (default: 8192)
 
 In the chat:
   Enter send · Ctrl+U clear input · Ctrl+C quit
