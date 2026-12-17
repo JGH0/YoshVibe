@@ -8,6 +8,7 @@
 //! verification command, retries failures with the previous evidence up to the
 //! step's `max_retries`, and escalates exhausted failures to the Manager.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -17,13 +18,13 @@ use serde_json::{Value, json};
 use crate::config::ContextPackage;
 use crate::contract::Contract;
 use crate::error::{Error, Result};
-use crate::ids::{PlanId, PlanRef, SessionId, StepId};
+use crate::ids::{PlanId, PlanRef, QuestionId, SessionId, StepId};
 use crate::manager::ManagerAdapter;
 use crate::materialize::{context_hash, materialize_context};
 use crate::model::{
-    ApprovalDecision, DispatchContext, DispatchContextKind, Escalation, EscalationKind, Plan,
-    PlanApproval, PlanRequest, PlanStep, PlanningResult, Task, WorkerDispatch, WorkerResult,
-    WorkerStatus, ordered_steps,
+    ApprovalDecision, DispatchContext, DispatchContextKind, Escalation, EscalationKind,
+    HumanQuestion, Plan, PlanApproval, PlanRequest, PlanStep, PlanningResult, SessionEvent, Task,
+    WorkerDispatch, WorkerResult, WorkerStatus, ordered_steps,
 };
 use crate::project::ProjectPaths;
 use crate::scope::{AppliedChange, apply_changes};
@@ -223,11 +224,118 @@ impl<M: ManagerAdapter> Conductor<M> {
         self.mode
     }
 
+    /// Pause an executing session between attempts/steps.
+    pub fn pause(&mut self, reason: impl Into<String>) -> Result<()> {
+        if !matches!(
+            self.session.state(),
+            SessionState::Executing | SessionState::Verifying
+        ) {
+            return Err(Error::Invalid(format!(
+                "cannot pause session while it is {}",
+                self.session.state()
+            )));
+        }
+        self.session.pause(reason)
+    }
+
+    /// Record a blocking human question and pause the session for the answer.
+    pub fn ask_human(
+        &mut self,
+        text: &str,
+        context: &str,
+        blocking: bool,
+        options: Vec<String>,
+    ) -> Result<HumanQuestion> {
+        let task_id = self
+            .session
+            .task_id()
+            .cloned()
+            .ok_or_else(|| Error::Invalid("session has no active task".to_owned()))?;
+        let question = HumanQuestion {
+            question_id: QuestionId::new(),
+            task_id,
+            text: text.to_owned(),
+            blocking,
+            context: context.to_owned(),
+            options,
+        };
+        question.validate()?;
+        self.session
+            .pause_for_human(&question, format!("human question: {}", question.text))?;
+        Ok(question)
+    }
+
+    /// Record the human's answer to the pending question and clear it.
+    pub fn answer_human(&mut self, answer: &str) -> Result<SessionEvent> {
+        let answer = answer.trim();
+        if answer.is_empty() {
+            return Err(Error::Invalid("human answer must not be blank".to_owned()));
+        }
+        let question_id =
+            self.session.pending_question().cloned().ok_or_else(|| {
+                Error::Invalid("session has no pending human question".to_owned())
+            })?;
+        let event = self
+            .session
+            .record_human_answer_for_question(&question_id, answer)?;
+        self.session.set_pending_question(None)?;
+        Ok(event)
+    }
+
+    /// Resume a paused execution or an `AWAITING_HUMAN` pause whose question
+    /// has been answered. Paused steps of the active plan become ready again.
+    pub fn resume(&mut self) -> Result<()> {
+        if self.mode == ExecutionMode::DryRun {
+            return Err(Error::Invalid(
+                "dry-run mode cannot resume Worker execution".to_owned(),
+            ));
+        }
+        if let Some(question_id) = self.session.pending_question() {
+            return Err(Error::Invalid(format!(
+                "cannot resume: human question `{question_id}` is still pending; answer it first"
+            )));
+        }
+        match self.session.state() {
+            SessionState::Paused | SessionState::AwaitingHuman => {}
+            other => {
+                return Err(Error::Invalid(format!(
+                    "cannot resume session in state {other}"
+                )));
+            }
+        }
+        if let Some(active) = self.session.active_plan().cloned() {
+            if let Some(plan) = self.session.plan_by_ref(&active)? {
+                for step in ordered_steps(&plan)? {
+                    match self.session.step_state(&step.id) {
+                        StepState::Paused => {
+                            self.session.transition_step(&step.id, StepState::Ready)?;
+                        }
+                        StepState::NeedsContext => {
+                            self.session.transition_step(&step.id, StepState::Ready)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.session.resume()?;
+        Ok(())
+    }
+
+    /// Whether the active plan has a step paused for human input or context.
+    pub fn has_paused_execution(&self) -> bool {
+        self.session
+            .steps()
+            .values()
+            .any(|state| matches!(state, StepState::Paused | StepState::NeedsContext))
+    }
+
     /// Ask the Manager for plans and record the result.
     ///
     /// Allowed from `GATHERING_CONTEXT` (first plan), `PLANNING` (after the
     /// human requested changes), `AWAITING_HUMAN` (after the human supplied
-    /// missing information), and `REJECTED` (new direction after a rejection).
+    /// missing information), `REPLANNING` (after execution escalated a
+    /// failure), and `REJECTED` (new direction after a rejection).
     pub fn plan(&mut self, goal: &str, context: &ContextPackage) -> Result<PlanningResult> {
         let task_id = self.session.task_id().cloned().ok_or_else(|| {
             Error::Invalid("session has no active task; call begin_task first".to_owned())
@@ -239,7 +347,7 @@ impl<M: ManagerAdapter> Conductor<M> {
             | SessionState::Rejected => {
                 self.session.transition(SessionState::Planning)?;
             }
-            SessionState::Planning => {}
+            SessionState::Planning | SessionState::Replanning => {}
             other => {
                 return Err(Error::Invalid(format!(
                     "cannot request planning while session is {other}"
@@ -260,7 +368,7 @@ impl<M: ManagerAdapter> Conductor<M> {
             goal: goal.to_owned(),
             context_package: context.items.clone(),
             constraints,
-            prior_attempts: Vec::new(),
+            prior_attempts: self.session.prior_attempts()?,
         };
 
         self.session.record_plan_request(&request)?;
@@ -276,8 +384,35 @@ impl<M: ManagerAdapter> Conductor<M> {
         self.session.record_planning_result(&result)?;
 
         if result.plans.is_empty() {
-            self.session.transition(SessionState::AwaitingHuman)?;
+            let text = result
+                .blocker
+                .clone()
+                .unwrap_or_else(|| "The Manager could not produce an executable plan.".to_owned());
+            let mut question_context =
+                format!("Manager could not produce an executable plan for task `{task_id}`.");
+            if !result.missing_information.is_empty() {
+                let _ = write!(
+                    question_context,
+                    " Missing information: {}",
+                    result.missing_information.join("; ")
+                );
+            }
+            let question = HumanQuestion {
+                question_id: QuestionId::new(),
+                task_id: task_id.clone(),
+                text,
+                blocking: true,
+                context: question_context,
+                options: Vec::new(),
+            };
+            self.session.pause_for_human(
+                &question,
+                "Manager needs human information or a decision before planning.",
+            )?;
         } else {
+            if self.session.pending_question().is_some() {
+                self.session.set_pending_question(None)?;
+            }
             self.session
                 .transition(SessionState::AwaitingPlanApproval)?;
         }
@@ -288,7 +423,9 @@ impl<M: ManagerAdapter> Conductor<M> {
     /// Approve one exact plan version.
     ///
     /// In dry-run mode the session moves through `EXECUTING` to `PAUSED` so the
-    /// approval is recorded but no Worker can be dispatched.
+    /// approval is recorded but no Worker can be dispatched. Completed steps
+    /// carried over unchanged from the previously approved plan stay complete;
+    /// changed or new steps start pending.
     pub fn approve(&mut self, plan_id: &PlanId, version: u32) -> Result<PlanApproval> {
         self.require_proposed_plan(plan_id, version)?;
 
@@ -297,6 +434,25 @@ impl<M: ManagerAdapter> Conductor<M> {
             .task_id()
             .cloned()
             .ok_or_else(|| Error::Invalid("session has no active task".to_owned()))?;
+
+        let new_plan = self
+            .session
+            .latest_planning_result()?
+            .and_then(|result| {
+                result
+                    .plans
+                    .into_iter()
+                    .find(|plan| plan.plan_id == *plan_id && plan.version == version)
+            })
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "plan `{plan_id}` v{version} is not available to approve"
+                ))
+            })?;
+        let previous_ref = self.session.active_plan().cloned();
+        let previous_steps = self.session.steps().clone();
+        let preserved =
+            self.preserved_completed_steps(previous_ref.as_ref(), &previous_steps, &new_plan)?;
 
         let approval = PlanApproval {
             task_id,
@@ -312,7 +468,10 @@ impl<M: ManagerAdapter> Conductor<M> {
             plan_id: plan_id.clone(),
             version,
         }))?;
-        self.session.clear_steps()?;
+        self.session.replace_steps(preserved)?;
+        if self.session.pending_question().is_some() {
+            self.session.set_pending_question(None)?;
+        }
         self.session.transition(SessionState::Executing)?;
 
         if self.mode == ExecutionMode::DryRun {
@@ -418,7 +577,23 @@ impl<M: ManagerAdapter> Conductor<M> {
     /// sequence. Stops after a step fails, pauses, or escalates to replanning.
     pub fn execute_ready_steps(&mut self) -> Result<Vec<StepExecution>> {
         let mut executions = Vec::new();
-        while self.session.state() == SessionState::Executing {
+        loop {
+            if self.session.state() != SessionState::Executing {
+                break;
+            }
+            if let Some(active) = self.session.active_plan().cloned() {
+                if let Some(plan) = self.session.plan_by_ref(&active)? {
+                    let all_complete = plan
+                        .steps
+                        .iter()
+                        .all(|step| self.session.step_state(&step.id) == StepState::Completed);
+                    if all_complete {
+                        self.session.transition(SessionState::Verifying)?;
+                        self.session.complete()?;
+                        break;
+                    }
+                }
+            }
             let execution = self.execute_next_step()?;
             let passed = execution.passed;
             executions.push(execution);
@@ -534,6 +709,16 @@ impl<M: ManagerAdapter> Conductor<M> {
                     name: None,
                     lines: None,
                     content: render_retry_evidence(&step.id, &failures),
+                });
+            }
+            if let Some(answer) = self.session.latest_human_answer()? {
+                context.push(DispatchContext {
+                    kind: DispatchContextKind::Note,
+                    reference: Some("human-answer".to_owned()),
+                    path: None,
+                    name: None,
+                    lines: None,
+                    content: format!("Human answer supplied by the user: {answer}"),
                 });
             }
             let hash = context_hash(&context)?;
@@ -679,8 +864,22 @@ impl<M: ManagerAdapter> Conductor<M> {
                         return Ok(execution);
                     }
                     WorkerStatus::NeedsHuman => {
-                        self.session.transition_step(&step.id, StepState::Failed)?;
-                        self.session.pause(reason)?;
+                        self.session.transition_step(&step.id, StepState::Paused)?;
+                        let question = HumanQuestion {
+                            question_id: QuestionId::new(),
+                            task_id: task_id.clone(),
+                            text: worker_result
+                                .question
+                                .clone()
+                                .unwrap_or_else(|| "Worker needs human input".to_owned()),
+                            blocking: true,
+                            context: format!(
+                                "Step `{}` of plan `{}` v{} requested human input. Worker task: {}",
+                                step.id, active.plan_id, active.version, step.worker_task
+                            ),
+                            options: Vec::new(),
+                        };
+                        self.session.pause_for_human(&question, reason)?;
                         return Ok(execution);
                     }
                     WorkerStatus::Blocked => {
@@ -1026,6 +1225,42 @@ impl<M: ManagerAdapter> Conductor<M> {
         Ok(())
     }
 
+    /// Completed steps from the previously approved plan that remain unchanged
+    /// (and whose dependencies are also preserved) in the new plan.
+    fn preserved_completed_steps(
+        &self,
+        previous_ref: Option<&PlanRef>,
+        previous_steps: &BTreeMap<StepId, StepState>,
+        new_plan: &Plan,
+    ) -> Result<BTreeMap<StepId, StepState>> {
+        let mut preserved = BTreeMap::new();
+        let Some(previous_ref) = previous_ref else {
+            return Ok(preserved);
+        };
+        let Some(previous_plan) = self.session.plan_by_ref(previous_ref)? else {
+            return Ok(preserved);
+        };
+        let previous_by_id: HashMap<&str, &PlanStep> = previous_plan
+            .steps
+            .iter()
+            .map(|step| (step.id.as_str(), step))
+            .collect();
+        for step in ordered_steps(new_plan)? {
+            let was_completed = previous_steps.get(&step.id) == Some(&StepState::Completed);
+            let unchanged = previous_by_id
+                .get(step.id.as_str())
+                .is_some_and(|old_step| steps_equivalent(old_step, step));
+            let dependencies_preserved = step
+                .depends_on
+                .iter()
+                .all(|dependency| preserved.get(dependency) == Some(&StepState::Completed));
+            if was_completed && unchanged && dependencies_preserved {
+                preserved.insert(step.id.clone(), StepState::Completed);
+            }
+        }
+        Ok(preserved)
+    }
+
     fn require_proposed_plan(&self, plan_id: &PlanId, version: u32) -> Result<()> {
         if self.session.state() != SessionState::AwaitingPlanApproval {
             return Err(Error::Invalid(format!(
@@ -1051,6 +1286,19 @@ impl<M: ManagerAdapter> Conductor<M> {
 
         Ok(())
     }
+}
+
+fn steps_equivalent(old: &PlanStep, new: &PlanStep) -> bool {
+    old.id == new.id
+        && old.worker_task == new.worker_task
+        && old.worker_model_hint == new.worker_model_hint
+        && old.context_refs == new.context_refs
+        && old.done_when == new.done_when
+        && old.verify == new.verify
+        && old.verification_criterion == new.verification_criterion
+        && old.verification_command == new.verification_command
+        && old.depends_on == new.depends_on
+        && old.scope == new.scope
 }
 
 fn select_step<'a>(

@@ -10,6 +10,7 @@
 //! saving state cannot produce duplicate IDs.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -22,8 +23,9 @@ use crate::error::{Error, Result};
 use crate::event_log::EventLog;
 use crate::ids::{EventId, PlanRef, QuestionId, SessionId, StepId, TaskId};
 use crate::model::{
-    ApprovalDecision, Escalation, EventType, HumanQuestion, Plan, PlanApproval, PlanRequest,
-    PlanningResult, SessionEvent, Task, WorkerDispatch, WorkerResult,
+    ApprovalDecision, AttemptOutcome, Escalation, EventType, HumanQuestion, Plan, PlanApproval,
+    PlanRequest, PlanningResult, PriorAttempt, SessionEvent, Task, WorkerDispatch, WorkerResult,
+    WorkerStatus,
 };
 use crate::project::ProjectPaths;
 use crate::state::{SessionState, StepState};
@@ -162,12 +164,14 @@ impl Session {
 
         let next_event_seq = next_event_seq(&events);
 
-        Ok(Self {
+        let session = Self {
             paths,
             record,
             log,
             next_event_seq,
-        })
+        };
+        session.write_summary()?;
+        Ok(session)
     }
 
     pub fn id(&self) -> &SessionId {
@@ -184,6 +188,10 @@ impl Session {
 
     pub fn active_plan(&self) -> Option<&PlanRef> {
         self.record.active_plan.as_ref()
+    }
+
+    pub fn pending_question(&self) -> Option<&QuestionId> {
+        self.record.pending_question.as_ref()
     }
 
     pub fn record_ref(&self) -> &SessionRecord {
@@ -210,6 +218,34 @@ impl Session {
         self.save()
     }
 
+    /// Replace persisted step states for a newly approved plan.
+    ///
+    /// `Completed` entries are steps carried over from the previous approved
+    /// plan; each is recorded as preserved so the event history explains why it
+    /// was not re-dispatched.
+    pub fn replace_steps(&mut self, steps: BTreeMap<StepId, StepState>) -> Result<()> {
+        let preserved: Vec<StepId> = steps
+            .iter()
+            .filter(|(_, state)| **state == StepState::Completed)
+            .map(|(step_id, _)| step_id.clone())
+            .collect();
+        self.record.steps = steps;
+        self.record.updated_at = Utc::now();
+        self.save()?;
+        for step_id in preserved {
+            self.record(
+                EventType::StepStateChanged,
+                json!({
+                    "step_id": step_id,
+                    "from": StepState::Completed,
+                    "to": StepState::Completed,
+                    "preserved": true,
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Transition one step state, persist it, and append the event.
     pub fn transition_step(&mut self, step_id: &StepId, next: StepState) -> Result<()> {
         let from = self.step_state(step_id);
@@ -223,15 +259,25 @@ impl Session {
         Ok(())
     }
 
-    /// Find the exact plan referenced by ID and version in the latest planning result.
+    /// Find the exact plan referenced by ID and version in the planning history.
+    ///
+    /// Searching from the newest planning result keeps active-plan lookup
+    /// working during replanning, before a new plan proposal is approved.
     pub fn plan_by_ref(&self, plan_ref: &PlanRef) -> Result<Option<Plan>> {
-        let Some(result) = self.latest_planning_result()? else {
-            return Ok(None);
-        };
-        Ok(result
-            .plans
-            .into_iter()
-            .find(|plan| plan.plan_id == plan_ref.plan_id && plan.version == plan_ref.version))
+        for event in self.events()?.iter().rev() {
+            if event.event_type != EventType::PlanningResult {
+                continue;
+            }
+            let result = PlanningResult::from_json_value(&event.payload)?;
+            if let Some(plan) = result
+                .plans
+                .into_iter()
+                .find(|plan| plan.plan_id == plan_ref.plan_id && plan.version == plan_ref.version)
+            {
+                return Ok(Some(plan));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether the log contains an explicit approval for this exact plan version.
@@ -282,7 +328,98 @@ impl Session {
         let bytes = serde_json::to_vec_pretty(&self.record)?;
         fs::write(&temporary, bytes)?;
         fs::rename(&temporary, &path)?;
+        self.write_summary()
+    }
+
+    /// Read the human-readable session summary, regenerating it on demand if
+    /// the snapshot file is missing.
+    pub fn summary(&self) -> Result<String> {
+        let path = self.paths.summary_path(self.id());
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(self.render_summary()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn write_summary(&self) -> Result<()> {
+        let path = self.paths.summary_path(self.id());
+        let temporary = path.with_extension("md.tmp");
+        fs::write(&temporary, self.render_summary())?;
+        fs::rename(&temporary, &path)?;
         Ok(())
+    }
+
+    fn render_summary(&self) -> String {
+        let record = &self.record;
+        let mut summary = String::new();
+        let _ = writeln!(summary, "# Session {}", record.session_id);
+        summary.push('\n');
+        let _ = writeln!(summary, "- State: {}", record.state);
+        let _ = writeln!(
+            summary,
+            "- Task ID: {}",
+            record
+                .task_id
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "none".to_owned())
+        );
+        let _ = writeln!(
+            summary,
+            "- Active plan: {}",
+            record
+                .active_plan
+                .as_ref()
+                .map(|plan| format!("{} v{}", plan.plan_id, plan.version))
+                .unwrap_or_else(|| "none".to_owned())
+        );
+        let _ = writeln!(
+            summary,
+            "- Pending question: {}",
+            record
+                .pending_question
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "none".to_owned())
+        );
+        let _ = writeln!(summary, "- Updated: {}", record.updated_at.to_rfc3339());
+        let _ = writeln!(
+            summary,
+            "- Event log: log.jsonl ({} event(s))",
+            self.next_event_seq
+        );
+        if self.next_event_seq > 0 {
+            let latest = self.next_event_seq - 1;
+            let first = latest.saturating_sub(4);
+            let recent: Vec<String> = (first..=latest)
+                .map(|seq| EventId::from_seq(seq).to_string())
+                .collect();
+            let _ = writeln!(summary, "- Recent event references: {}", recent.join(", "));
+        }
+        summary.push_str("- Structured state: state.json\n");
+        summary.push_str("\n## Steps\n");
+        let mut wrote_step = false;
+        if let Some(active) = record.active_plan.as_ref() {
+            if let Ok(Some(plan)) = self.plan_by_ref(active) {
+                if let Ok(steps) = crate::model::ordered_steps(&plan) {
+                    for step in steps {
+                        let _ = writeln!(summary, "- {}: {}", step.id, self.step_state(&step.id));
+                        wrote_step = true;
+                    }
+                }
+            }
+        }
+        if !wrote_step {
+            if record.steps.is_empty() {
+                summary.push_str("- (none)\n");
+            } else {
+                for (step_id, state) in &record.steps {
+                    let _ = writeln!(summary, "- {step_id}: {state}");
+                }
+            }
+        }
+        summary
     }
 
     /// Apply a checked session state transition.
@@ -442,6 +579,49 @@ impl Session {
         self.record(EventType::HumanAnswer, json!({ "text": answer.into() }))
     }
 
+    /// Record a human answer correlated to the question that was pending.
+    pub fn record_human_answer_for_question(
+        &mut self,
+        question_id: &QuestionId,
+        answer: impl Into<String>,
+    ) -> Result<SessionEvent> {
+        self.require_task_optional()?;
+        self.record(
+            EventType::HumanAnswer,
+            json!({ "question_id": question_id, "text": answer.into() }),
+        )
+    }
+
+    /// Pause the session and record a blocking question for the human.
+    pub fn pause_for_human(
+        &mut self,
+        question: &HumanQuestion,
+        reason: impl Into<String>,
+    ) -> Result<()> {
+        self.record_human_question(question)?;
+        self.set_pending_question(Some(question.question_id.clone()))?;
+        match self.record.state {
+            SessionState::Executing | SessionState::Verifying => {
+                self.pause(reason)?;
+                self.transition(SessionState::AwaitingHuman)?;
+            }
+            SessionState::Planning
+            | SessionState::AwaitingPlanApproval
+            | SessionState::Rejected
+            | SessionState::Paused
+            | SessionState::Replanning => {
+                self.transition(SessionState::AwaitingHuman)?;
+            }
+            SessionState::AwaitingHuman => {}
+            other => {
+                return Err(Error::Invalid(format!(
+                    "cannot ask the human while session is {other}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Record a checked step transition in the event log.
     pub fn record_step_state(
         &mut self,
@@ -499,6 +679,156 @@ impl Session {
         Ok(None)
     }
 
+    /// Read the most recent human answer, if any.
+    pub fn latest_human_answer(&self) -> Result<Option<String>> {
+        for event in self.events()?.iter().rev() {
+            if event.event_type == EventType::HumanAnswer {
+                return Ok(event
+                    .payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read the pending blocking human question, if one is recorded.
+    pub fn pending_human_question(&self) -> Result<Option<HumanQuestion>> {
+        let Some(question_id) = self.pending_question() else {
+            return Ok(None);
+        };
+        for event in self.events()?.iter().rev() {
+            if event.event_type == EventType::HumanQuestion {
+                let question = HumanQuestion::from_json_value(&event.payload)?;
+                if question.question_id == *question_id {
+                    return Ok(Some(question));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read the most recent escalation sent to the Manager, if any.
+    pub fn latest_escalation(&self) -> Result<Option<Escalation>> {
+        for event in self.events()?.iter().rev() {
+            if event.event_type == EventType::Escalation {
+                return Ok(Some(Escalation::from_json_value(&event.payload)?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Summarise recorded Worker, verification, and escalation evidence for a
+    /// Manager planning request. Each summary references its source event ID.
+    pub fn prior_attempts(&self) -> Result<Vec<PriorAttempt>> {
+        let mut attempts = Vec::new();
+        for event in self.events()? {
+            let (step_id, summary, outcome) = match event.event_type {
+                EventType::WorkerResult => {
+                    let result = WorkerResult::from_json_value(&event.payload)?;
+                    let status = match result.status {
+                        WorkerStatus::Success => "success",
+                        WorkerStatus::Failed => "failed",
+                        WorkerStatus::NeedsContext => "needs_context",
+                        WorkerStatus::NeedsHuman => "needs_human",
+                        WorkerStatus::Blocked => "blocked",
+                    };
+                    let outcome = match result.status {
+                        WorkerStatus::Success => AttemptOutcome::Success,
+                        WorkerStatus::Blocked => AttemptOutcome::Blocked,
+                        _ => AttemptOutcome::Failed,
+                    };
+                    let detail = result
+                        .error
+                        .as_deref()
+                        .or(result.context_request.as_deref())
+                        .or(result.question.as_deref())
+                        .unwrap_or(&result.summary);
+                    (
+                        Some(result.step_id),
+                        format!(
+                            "{} worker attempt {} reported {status}: {}",
+                            event.event_id,
+                            result.attempt.unwrap_or(0),
+                            truncate_summary(detail, 500)
+                        ),
+                        outcome,
+                    )
+                }
+                EventType::VerificationResult => {
+                    let step_id =
+                        serde_json::from_value::<StepId>(event.payload["step_id"].clone()).ok();
+                    let passed = event.payload["passed"].as_bool().unwrap_or(false);
+                    let attempt = event.payload["attempt"].as_u64().unwrap_or(0);
+                    let exit_code = event.payload["exit_code"].as_i64().unwrap_or(-1);
+                    let command = event.payload["command"].as_str().unwrap_or("(unknown)");
+                    let output_tail = event.payload["output_tail"].as_str().unwrap_or("");
+                    let tail = if output_tail.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "; output tail: {}",
+                            truncate_summary(output_tail.trim(), 500)
+                        )
+                    };
+                    let step_label = step_id
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "?".to_owned());
+                    (
+                        step_id,
+                        format!(
+                            "{} verification attempt {attempt} for step `{step_label}` {} (exit code {exit_code}): `{}`{}",
+                            event.event_id,
+                            if passed { "passed" } else { "failed" },
+                            truncate_summary(command, 300),
+                            tail
+                        ),
+                        if passed {
+                            AttemptOutcome::Success
+                        } else {
+                            AttemptOutcome::Failed
+                        },
+                    )
+                }
+                EventType::Escalation => {
+                    let escalation = Escalation::from_json_value(&event.payload)?;
+                    let evidence = serde_json::to_string(&escalation.evidence)
+                        .unwrap_or_else(|_| "[]".to_owned());
+                    let outcome = if escalation.trigger.to_ascii_lowercase().contains("blocked") {
+                        AttemptOutcome::Blocked
+                    } else {
+                        AttemptOutcome::Failed
+                    };
+                    let step_label = escalation
+                        .step_id
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "?".to_owned());
+                    (
+                        escalation.step_id,
+                        format!(
+                            "{} escalation ({:?}) for step `{step_label}`: {}; evidence: {}",
+                            event.event_id,
+                            escalation.kind,
+                            truncate_summary(&escalation.trigger, 500),
+                            truncate_summary(&evidence, 1200)
+                        ),
+                        outcome,
+                    )
+                }
+                _ => continue,
+            };
+            attempts.push(PriorAttempt {
+                step_id,
+                summary,
+                outcome,
+            });
+        }
+        Ok(attempts)
+    }
+
     /// Feedback from a `changes_requested` decision that has not yet been
     /// answered by a newer planning result.
     ///
@@ -538,6 +868,16 @@ impl Session {
                 "session has no active task; a task must be received first".to_owned(),
             ))
         }
+    }
+}
+
+fn truncate_summary(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
     }
 }
 

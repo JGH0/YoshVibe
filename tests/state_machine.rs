@@ -37,6 +37,10 @@ fn session_pause_resume_and_replan_are_allowed() {
         .unwrap()
         .transition(SessionState::Executing)
         .unwrap();
+
+    SessionState::AwaitingHuman
+        .transition(SessionState::Executing)
+        .unwrap();
 }
 
 #[test]

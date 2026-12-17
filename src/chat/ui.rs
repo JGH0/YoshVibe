@@ -163,6 +163,11 @@ const COMMANDS: &[CommandSpec] = &[
         takes_args: false,
     },
     CommandSpec {
+        name: "/resume",
+        description: "Resume a paused approved plan",
+        takes_args: false,
+    },
+    CommandSpec {
         name: "/compaction",
         description: "Compact chat history (keep first 2, last 3)",
         takes_args: false,
@@ -1108,7 +1113,10 @@ impl ChatApp {
                 "Type a correction and press Enter to replan · /retry".to_owned()
             }
             "REJECTED" => "Send new direction to replan, or /new".to_owned(),
-            "PAUSED" => "Dry-run complete · /new for another task · /status".to_owned(),
+            "REPLANNING" => {
+                "Execution escalated · /retry to ask Manager for a revised plan".to_owned()
+            }
+            "PAUSED" => "Paused · /resume to continue · /new for another task · /status".to_owned(),
             "COMPLETED" => "Task complete · /new for another task".to_owned(),
             _ => " /help for commands · /quit to exit".to_owned(),
         }

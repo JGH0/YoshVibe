@@ -165,13 +165,35 @@ Phase 4 additions:
   retries with Worker/verification evidence, escalation evidence, and stopping
   downstream steps after failure.
 
-## Phase 5 — replanning and resume
+## Phase 5 — replanning and resume (implemented)
 
-- [ ] Send execution evidence to Manager.
-- [ ] Require human approval for materially revised plans.
-- [ ] Preserve completed work where still valid.
-- [ ] Implement pause/resume and pending human questions.
-- [ ] Restore from summary + structured state + event log references.
+- [x] Send execution evidence to Manager.
+- [x] Require human approval for materially revised plans.
+- [x] Preserve completed work where still valid.
+- [x] Implement pause/resume and pending human questions.
+- [x] Restore from summary + structured state + event log references.
+
+Phase 5 additions:
+
+- `src/session.rs` — `prior_attempts` summarises Worker results, verification
+  outcomes, and escalations with source event IDs for `PlanRequest`; sessions
+  maintain `summary.md` with state, active plan, step status, pending question,
+  recent event references, and structured-state pointers.
+- `src/conductor.rs` — `plan` accepts `REPLANNING`, sends execution evidence to
+  the Manager, and still routes revised plans through explicit human approval.
+  Approval preserves completed steps that are unchanged (including dependency
+  validity) and records a preservation event; changed or new steps start
+  pending. `pause`, `resume`, `ask_human`, and `answer_human` handle pending
+  human questions and resumable pauses; Worker `needs_human` results create a
+  `HumanQuestion` and resume with the answer in dispatch context.
+- `src/state.rs` — `AWAITING_HUMAN` can resume to `EXECUTING` after a pending
+  question is answered.
+- `src/chat/engine.rs` and `src/chat/ui.rs` — `/resume`, human-question
+  answering, replanning from `REPLANNING`, restored summary display on resume,
+  and pending-question/escalation status.
+- `tests/replanning.rs` — evidence-bearing replanning, approval gating,
+  completed-step preservation, human question pause/resume, manual pause/resume,
+  and summary/state restoration.
 
 ## Phase 6 — quality and cost controls
 

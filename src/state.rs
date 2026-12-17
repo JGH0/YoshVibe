@@ -57,6 +57,7 @@ impl SessionState {
                 | (AwaitingPlanApproval, Rejected)
                 | (AwaitingPlanApproval, Executing)
                 | (AwaitingHuman, Planning)
+                | (AwaitingHuman, Executing)
                 | (Executing, Paused)
                 | (Executing, Replanning)
                 | (Executing, Verifying)

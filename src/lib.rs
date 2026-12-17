@@ -11,6 +11,9 @@
 //!   deterministic verification.
 //! - Phase 4: topological sequential multi-step execution, bounded retries
 //!   with failure evidence, and Manager escalation on exhausted failures.
+//! - Phase 5: evidence-bearing replanning with mandatory reapproval,
+//!   preservation of completed work, pause/resume with pending human
+//!   questions, and summary/state/event-log restoration.
 //!
 //! The JSON Schemas in `spec/schemas/` are embedded at compile time and remain
 //! the authority for message shape. Types add ergonomics and a second layer of

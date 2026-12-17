@@ -36,7 +36,7 @@ AWAITING_PLAN_APPROVAL
                                                         COMPLETED
 ```
 
-`AWAITING_HUMAN` is a resumable pause. It stores the reason, pending question, completed work, pending work, and relevant plan/step identity.
+`AWAITING_HUMAN` is a resumable pause. It stores the reason, pending question, completed work, pending work, and relevant plan/step identity. Once the pending question is answered, it may return to `PLANNING` for new information or resume to `EXECUTING` for paused approved work.
 
 A rejected proposal is retained in history. The session may return to planning after the human provides new direction.
 

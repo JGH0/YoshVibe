@@ -282,10 +282,22 @@ impl Engine {
         });
 
         let state = conductor.session().state();
+        let summary = conductor.session().summary().unwrap_or_default();
         self.emit(ChatEvent::Assistant(format!(
-            "Resumed session `{}` in state {state}.",
+            "Resumed session `{}` in state {state}.\n\n{summary}",
             conductor.session().id()
         )));
+        if let Ok(Some(question)) = conductor.session().pending_human_question() {
+            self.emit(ChatEvent::Assistant(format!(
+                "Pending human question `{}`: {}",
+                question.question_id, question.text
+            )));
+        } else if state == SessionState::Paused {
+            self.emit(ChatEvent::Assistant(
+                "This session is paused. Type /resume to continue executing the approved plan."
+                    .to_owned(),
+            ));
+        }
 
         if let Some(result) = &self.latest {
             self.emit(ChatEvent::Assistant(format_planning_result(result)));
@@ -382,6 +394,9 @@ impl Engine {
         if text == "/retry" {
             return self.retry();
         }
+        if text == "/resume" {
+            return self.resume_execution();
+        }
         if text == "/compaction" || text == "/compact" {
             // self.emit(ChatEvent::Assistant("[debug] Matched /compaction, calling compact_session".to_owned()));
             return self.compact_session();
@@ -410,12 +425,42 @@ impl Engine {
 
         match state {
             SessionState::AwaitingPlanApproval => self.handle_review(text),
-            SessionState::AwaitingHuman | SessionState::Rejected | SessionState::Planning => {
+            SessionState::AwaitingHuman => {
+                let paused_execution = self
+                    .conductor
+                    .as_ref()
+                    .is_some_and(|conductor| conductor.has_paused_execution());
+                if paused_execution {
+                    self.answer_and_resume(text)
+                } else {
+                    let has_question = self
+                        .conductor
+                        .as_ref()
+                        .is_some_and(|conductor| conductor.session().pending_question().is_some());
+                    if has_question {
+                        let conductor = self.conductor.as_mut().ok_or_else(|| {
+                            Error::Invalid("session is not initialised".to_owned())
+                        })?;
+                        conductor.answer_human(text)?;
+                    }
+                    self.notes.push(text.to_owned());
+                    self.replan()
+                }
+            }
+            SessionState::Rejected | SessionState::Planning | SessionState::Replanning => {
                 self.notes.push(text.to_owned());
                 self.replan()
             }
             SessionState::GatheringContext => self.replan(),
-            SessionState::Paused | SessionState::Completed => {
+            SessionState::Paused => {
+                self.emit(ChatEvent::Assistant(
+                    "This session is paused. Type /resume to continue executing the approved plan, \
+                     or /status for details."
+                        .to_owned(),
+                ));
+                Ok(())
+            }
+            SessionState::Completed => {
                 self.emit(ChatEvent::Assistant(
                     "This session has no further automatic step. Type /status for details or /new \
                      to plan another task."
@@ -423,7 +468,7 @@ impl Engine {
                 ));
                 Ok(())
             }
-            SessionState::Executing | SessionState::Verifying | SessionState::Replanning => {
+            SessionState::Executing | SessionState::Verifying => {
                 self.emit(ChatEvent::Assistant(
                     "The session is in an execution phase. Type /status for details.".to_owned(),
                 ));
@@ -617,7 +662,7 @@ impl Engine {
             }
         };
         self.emit(ChatEvent::Busy(false));
-        let passed = !executions.is_empty() && executions.iter().all(|execution| execution.passed);
+        let passed = executions.iter().all(|execution| execution.passed);
         let state = self
             .conductor
             .as_ref()
@@ -629,8 +674,13 @@ impl Engine {
             .map(format_step_execution)
             .collect::<Vec<_>>()
             .join("\n");
+        let detail = if rendered.is_empty() {
+            "No pending steps needed; completed work was preserved.".to_owned()
+        } else {
+            rendered
+        };
         self.emit(ChatEvent::Assistant(format!(
-            "Approved plan `{plan_id}` v{version}.\n\n{rendered}"
+            "Approved plan `{plan_id}` v{version}.\n\n{detail}"
         )));
         if passed && state == SessionState::Completed {
             self.emit(ChatEvent::Assistant(
@@ -721,7 +771,9 @@ impl Engine {
             return Ok(());
         };
 
-        match conductor.session().state() {
+        let state = conductor.session().state();
+        let paused_execution = conductor.has_paused_execution();
+        match state {
             SessionState::AwaitingPlanApproval => {
                 self.emit(ChatEvent::Assistant(
                     "A plan is already awaiting your review. Approve it or send feedback."
@@ -729,7 +781,26 @@ impl Engine {
                 ));
                 Ok(())
             }
-            SessionState::Paused | SessionState::Completed => {
+            SessionState::Paused => {
+                if paused_execution {
+                    self.resume_execution()
+                } else {
+                    self.emit(ChatEvent::Assistant(
+                        "This session has no further automatic step. Type /resume if the plan was \
+                         paused, /status for details, or /new to plan another task."
+                            .to_owned(),
+                    ));
+                    Ok(())
+                }
+            }
+            SessionState::AwaitingHuman if paused_execution => {
+                self.emit(ChatEvent::Assistant(
+                    "Answer the pending human question first; the plan resumes after that."
+                        .to_owned(),
+                ));
+                Ok(())
+            }
+            SessionState::Completed => {
                 self.emit(ChatEvent::Assistant(
                     "This session has no further automatic step. Type /status for details or /new \
                      to plan another task."
@@ -739,6 +810,76 @@ impl Engine {
             }
             _ => self.replan(),
         }
+    }
+
+    fn resume_execution(&mut self) -> Result<()> {
+        {
+            let conductor = self
+                .conductor
+                .as_mut()
+                .ok_or_else(|| Error::Invalid("session is not initialised".to_owned()))?;
+            conductor.resume()?;
+        }
+        self.execute_after_resume()
+    }
+
+    fn answer_and_resume(&mut self, answer: &str) -> Result<()> {
+        {
+            let conductor = self
+                .conductor
+                .as_mut()
+                .ok_or_else(|| Error::Invalid("session is not initialised".to_owned()))?;
+            conductor.answer_human(answer)?;
+            conductor.resume()?;
+        }
+        self.execute_after_resume()
+    }
+
+    fn execute_after_resume(&mut self) -> Result<()> {
+        self.emit(ChatEvent::Status(
+            "resuming approved plan from persisted state…".to_owned(),
+        ));
+        self.emit(ChatEvent::Busy(true));
+        let executions = {
+            let conductor = self
+                .conductor
+                .as_mut()
+                .ok_or_else(|| Error::Invalid("session is not initialised".to_owned()))?;
+            match conductor.execute_ready_steps() {
+                Ok(executions) => executions,
+                Err(error) => {
+                    self.emit(ChatEvent::Busy(false));
+                    return Err(error);
+                }
+            }
+        };
+        self.emit(ChatEvent::Busy(false));
+        let state = self
+            .conductor
+            .as_ref()
+            .expect("conductor initialised above")
+            .session()
+            .state();
+        let rendered = executions
+            .iter()
+            .map(format_step_execution)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if rendered.is_empty() {
+            self.emit(ChatEvent::Assistant(format!(
+                "Resumed plan execution. Session state: {state}."
+            )));
+        } else {
+            self.emit(ChatEvent::Assistant(rendered));
+        }
+        if state == SessionState::Completed {
+            self.emit(ChatEvent::Assistant(
+                "Plan completed and verified. Type /new to plan another task, or /quit to exit."
+                    .to_owned(),
+            ));
+        }
+        self.send_meta();
+        Ok(())
     }
 
     fn status(&self) -> Result<()> {
@@ -776,9 +917,27 @@ impl Engine {
         } else {
             message.push_str("\nActive plan: none");
         }
+        if let Some(question_id) = session.pending_question() {
+            message.push_str(&format!("\nPending question: {question_id}"));
+            if let Ok(Some(question)) = session.pending_human_question() {
+                message.push_str(&format!("\n  {}", question.text));
+            }
+        }
+        if let Ok(Some(escalation)) = session.latest_escalation() {
+            message.push_str(&format!(
+                "\nLatest escalation: {:?} — {}",
+                escalation.kind, escalation.trigger
+            ));
+        }
         message.push_str(&format!(
             "\nSession dir: {}",
             session.session_dir().display()
+        ));
+        message.push_str(&format!(
+            "\nSummary: {}",
+            ProjectPaths::new(&self.project)
+                .summary_path(session.id())
+                .display()
         ));
         message.push_str(&format!(
             "\nCaps: output {} tokens per attempt, context window {} tokens",
@@ -1176,6 +1335,7 @@ Commands:
   /changes [n] <text>   Ask the Manager to revise a plan
   /reject [n] <reason>  Reject a proposed plan
   /retry                Ask the Manager again
+  /resume               Resume a paused approved plan
   /plan                 Show the latest proposal
   /models               Choose models per role, with fallbacks
   /connect              Add or update a model provider

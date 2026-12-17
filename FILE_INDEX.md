@@ -50,5 +50,6 @@
 - `tests/context.rs`
 - `tests/contracts.rs`
 - `tests/execution.rs`
+- `tests/replanning.rs`
 - `tests/session_log.rs`
 - `tests/state_machine.rs`
