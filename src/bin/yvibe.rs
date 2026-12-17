@@ -13,7 +13,8 @@ use yvibe::manager::{ModelRouter, OllamaConfig};
 use yvibe::model::PlanningResult;
 use yvibe::project::ProjectPaths;
 use yvibe::provider::{Credentials, ModelRole, ProjectConfig};
-use yvibe::render::format_planning_result;
+use yvibe::render::{format_planning_result, format_step_execution};
+use yvibe::worker::WorkerRouter;
 use yvibe::{Error, PlanId, Session, SessionId};
 
 fn main() -> ExitCode {
@@ -147,6 +148,7 @@ struct PlanArgs {
     timeout: Option<u64>,
     num_ctx: Option<u32>,
     num_predict: Option<u32>,
+    dry_run: bool,
 }
 
 fn cmd_plan(rest: &[String]) -> yvibe::Result<ExitCode> {
@@ -161,6 +163,7 @@ fn cmd_plan(rest: &[String]) -> yvibe::Result<ExitCode> {
         timeout: None,
         num_ctx: None,
         num_predict: None,
+        dry_run: false,
     };
 
     let mut iter = rest.iter();
@@ -190,6 +193,8 @@ fn cmd_plan(rest: &[String]) -> yvibe::Result<ExitCode> {
             }
             "--think" => args.think = Some(true),
             "--no-think" => args.think = Some(false),
+            "--dry-run" => args.dry_run = true,
+            "--execute" => args.dry_run = false,
             "-h" | "--help" => {
                 print_help();
                 return Ok(ExitCode::SUCCESS);
@@ -257,8 +262,27 @@ fn cmd_plan(rest: &[String]) -> yvibe::Result<ExitCode> {
         if config.think { "on" } else { "off" }
     );
 
-    let (mut conductor, _task) =
-        Conductor::start(paths, manager, &task_text, &project, ExecutionMode::DryRun)?;
+    let mode = if args.dry_run {
+        ExecutionMode::DryRun
+    } else {
+        ExecutionMode::Execute
+    };
+    let worker = if mode == ExecutionMode::Execute {
+        let worker = WorkerRouter::from_config(&model_config, &config, &credentials)?;
+        eprintln!(
+            "Worker models: {}",
+            worker.labels().collect::<Vec<_>>().join(" → ")
+        );
+        Some(worker)
+    } else {
+        None
+    };
+
+    let (conductor, _task) = Conductor::start(paths, manager, &task_text, &project, mode)?;
+    let mut conductor = match worker {
+        Some(worker) => conductor.with_worker(worker),
+        None => conductor,
+    };
 
     println!("Session: {}", conductor.session().id());
     println!(
@@ -339,9 +363,20 @@ fn cmd_plan(rest: &[String]) -> yvibe::Result<ExitCode> {
                     let plan = &result.plans[index - 1];
                     conductor.approve(&plan.plan_id, plan.version)?;
                     println!("\nApproved plan `{}` v{}.", plan.plan_id, plan.version);
-                    println!("Dry-run mode: approval is recorded; no Workers were dispatched.");
+                    if mode == ExecutionMode::DryRun {
+                        println!("Dry-run mode: approval is recorded; no Workers were dispatched.");
+                        println!("Session state: {}.", conductor.session().state());
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    println!("Dispatching one Worker for the next ready step…");
+                    let execution = conductor.execute_next_step()?;
+                    print!("{}", format_step_execution(&execution));
                     println!("Session state: {}.", conductor.session().state());
-                    return Ok(ExitCode::SUCCESS);
+                    return Ok(if execution.passed {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    });
                 }
                 _ => println!(
                     "Enter a plan number between 1 and {}, or c/r/q.",
@@ -482,7 +517,7 @@ fn parse_number<T: std::str::FromStr>(value: &str, flag: &str) -> yvibe::Result<
 fn print_help() {
     println!(
         "\
-YoshVibe yvibe — Phase 2 dry-run planner
+YoshVibe yvibe — planner and single-step Worker executor
 
 Usage:
   yvibe [options]             start the interactive chat interface
@@ -506,6 +541,8 @@ chat-only options:
 
 plan-only options:
   --task TEXT          task description (otherwise prompted)
+  --dry-run            record approval without dispatching a Worker
+  --execute            dispatch one Worker and verify it (default)
 
 Environment:
   YVIBE_OLLAMA_HOST or OLLAMA_HOST, YVIBE_MANAGER_MODEL,
@@ -513,8 +550,9 @@ Environment:
   YVIBE_MANAGER_MAX_REPAIRS, YVIBE_MANAGER_TEMPERATURE,
   YVIBE_MANAGER_NUM_PREDICT, YVIBE_MANAGER_NUM_CTX
 
-Phase 2 is dry-run only: approval records the plan and pauses the session,
-and no Worker is ever dispatched.",
+After approval, the Conductor materialises the step's context, enforces its
+edit scope, dispatches the Worker, applies scoped changes, and runs the step's
+deterministic verification command before marking it complete.",
         yvibe::manager::DEFAULT_MANAGER_MODEL,
         yvibe::manager::DEFAULT_OLLAMA_HOST
     );

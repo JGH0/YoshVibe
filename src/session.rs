@@ -9,6 +9,7 @@
 //! re-derived from the log on open, so a crash between appending an event and
 //! saving state cannot produce duplicate IDs.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -21,7 +22,7 @@ use crate::error::{Error, Result};
 use crate::event_log::EventLog;
 use crate::ids::{EventId, PlanRef, QuestionId, SessionId, StepId, TaskId};
 use crate::model::{
-    ApprovalDecision, Escalation, EventType, HumanQuestion, PlanApproval, PlanRequest,
+    ApprovalDecision, Escalation, EventType, HumanQuestion, Plan, PlanApproval, PlanRequest,
     PlanningResult, SessionEvent, Task, WorkerDispatch, WorkerResult,
 };
 use crate::project::ProjectPaths;
@@ -42,6 +43,9 @@ pub struct SessionRecord {
     pub updated_at: DateTime<Utc>,
     pub active_plan: Option<PlanRef>,
     pub pending_question: Option<QuestionId>,
+    /// Latest persisted state for each step of the active plan.
+    #[serde(default)]
+    pub steps: BTreeMap<StepId, StepState>,
 }
 
 /// A live Conductor session.
@@ -87,6 +91,7 @@ impl Session {
             updated_at: now,
             active_plan: None,
             pending_question: None,
+            steps: BTreeMap::new(),
         };
 
         let log = EventLog::new(paths.log_path(&session_id));
@@ -183,6 +188,80 @@ impl Session {
 
     pub fn record_ref(&self) -> &SessionRecord {
         &self.record
+    }
+
+    /// Persisted state of one step; unknown steps start as `PENDING`.
+    pub fn step_state(&self, step_id: &StepId) -> StepState {
+        self.record
+            .steps
+            .get(step_id)
+            .copied()
+            .unwrap_or(StepState::Pending)
+    }
+
+    pub fn steps(&self) -> &BTreeMap<StepId, StepState> {
+        &self.record.steps
+    }
+
+    /// Reset stored step states when a new plan is approved.
+    pub fn clear_steps(&mut self) -> Result<()> {
+        self.record.steps.clear();
+        self.record.updated_at = Utc::now();
+        self.save()
+    }
+
+    /// Transition one step state, persist it, and append the event.
+    pub fn transition_step(&mut self, step_id: &StepId, next: StepState) -> Result<()> {
+        let from = self.step_state(step_id);
+        from.transition(next)?;
+        self.record.steps.insert(step_id.clone(), next);
+        self.record.updated_at = Utc::now();
+        self.record(
+            EventType::StepStateChanged,
+            json!({ "step_id": step_id, "from": from, "to": next }),
+        )?;
+        Ok(())
+    }
+
+    /// Find the exact plan referenced by ID and version in the latest planning result.
+    pub fn plan_by_ref(&self, plan_ref: &PlanRef) -> Result<Option<Plan>> {
+        let Some(result) = self.latest_planning_result()? else {
+            return Ok(None);
+        };
+        Ok(result
+            .plans
+            .into_iter()
+            .find(|plan| plan.plan_id == plan_ref.plan_id && plan.version == plan_ref.version))
+    }
+
+    /// Whether the log contains an explicit approval for this exact plan version.
+    pub fn has_approval(&self, plan_ref: &PlanRef) -> Result<bool> {
+        for event in self.events()? {
+            if event.event_type == EventType::PlanApproved {
+                let approval = PlanApproval::from_json_value(&event.payload)?;
+                if approval.decision == ApprovalDecision::Approved
+                    && approval.plan_id == plan_ref.plan_id
+                    && approval.plan_version == plan_ref.version
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Next attempt number for a step, derived from recorded dispatches.
+    pub fn next_attempt(&self, step_id: &StepId) -> Result<u32> {
+        let mut attempts = 0u32;
+        for event in self.events()? {
+            if event.event_type == EventType::WorkerDispatched {
+                let dispatch = WorkerDispatch::from_json_value(&event.payload)?;
+                if dispatch.step_id == *step_id {
+                    attempts = attempts.max(dispatch.attempt);
+                }
+            }
+        }
+        Ok(attempts + 1)
     }
 
     pub fn log_path(&self) -> &Path {
@@ -334,6 +413,18 @@ impl Session {
     pub fn record_worker_result(&mut self, result: &WorkerResult) -> Result<SessionEvent> {
         self.require_task(&result.task_id)?;
         self.record_contract(EventType::WorkerResult, result)
+    }
+
+    /// Record the resolved context identity for a dispatch.
+    pub fn record_context_added(&mut self, payload: Value) -> Result<SessionEvent> {
+        self.require_task_optional()?;
+        self.record(EventType::ContextAdded, payload)
+    }
+
+    /// Record one deterministic verification result payload.
+    pub fn record_verification_result(&mut self, payload: Value) -> Result<SessionEvent> {
+        self.require_task_optional()?;
+        self.record(EventType::VerificationResult, payload)
     }
 
     pub fn record_escalation(&mut self, escalation: &Escalation) -> Result<SessionEvent> {

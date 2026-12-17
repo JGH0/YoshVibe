@@ -42,7 +42,7 @@ The Conductor is the single source of truth for conversation history, project co
 
 ## Status and implementation approach
 
-Phase 1 and Phase 2 are implemented in Rust. Phase 1 provides runtime types mirroring the schemas, two-layer validation (JSON Schema plus semantic rules), an append-only JSONL event log, structured session state, and checked session/step state machines. Phase 2 adds Conductor context packaging, an Ollama-backed Manager adapter (default `flint-1.1:latest`), OpenAI-compatible providers, role-based model chains with fallbacks, and the dry-run planning workflow: approve, request changes, or reject exact plan versions. Run `cargo test` to exercise all suites.
+Phases 1–3 are implemented in Rust. Phase 1 provides runtime types mirroring the schemas, two-layer validation (JSON Schema plus semantic rules), an append-only JSONL event log, structured session state, and checked session/step state machines. Phase 2 adds Conductor context packaging, Manager adapters, OpenAI-compatible providers, role-based model chains with fallbacks, and plan approval/change/rejection. Phase 3 adds Worker adapters, literal context materialisation, allow/deny edit-scope enforcement, single-step dispatch, WorkerResult validation, deterministic verification commands, and persistent execution evidence. Run `cargo test` to exercise all suites.
 
 ```sh
 # Requires a local Ollama server and the model named above.
@@ -53,8 +53,11 @@ cargo run --bin yvibe -- chat --project /path/to/repo
 # Resume an existing session
 cargo run --bin yvibe -- chat --project /path/to/repo --session <session-id>
 
-# One-shot interactive planning
+# One-shot interactive planning; approving executes one approved step
 cargo run --bin yvibe -- plan --project /path/to/repo --task "Add a feature"
+
+# Planning only, without dispatching a Worker
+cargo run --bin yvibe -- plan --project /path/to/repo --task "Add a feature" --dry-run
 
 # Inspect a stored session
 cargo run --bin yvibe -- show --project /path/to/repo <session-id>
@@ -76,7 +79,7 @@ Inside the chat, describe the task. When plans arrive, type a plan number to app
 - Provider and model choices are shareable and saved to `.yvibe/config.json`.
 - API keys are stored outside the repository in `$XDG_CONFIG_HOME/yvibe/credentials.json` (mode `0600`), or read from the provider's environment variable such as `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, or `GEMINI_API_KEY`.
 - The Manager chain is used by both `yvibe chat` and `yvibe plan`.
-- Worker models can be selected now; execution arrives in Phase 3.
+- Worker chains are tried in order when an approved step is dispatched.
 - Conductor models are reserved for future context packaging and coordination features.
 
 ## Chat sessions
@@ -92,7 +95,7 @@ The chat interface includes a right-side panel showing:
 - Total tokens and cost
 - Context window usage percentage with a visual progress bar
 
-Phase 2 never dispatches a Worker; approval records the active plan and pauses the session. Phase 3 (one Worker, one step) is next. Keep Worker execution sequential in v1. Parallel execution, advanced skill loading, and broader Worker tool access are deferred.
+Approving a plan dispatches one Worker for one ready step (sequential in v1). The Conductor materialises only the step's literal context, rejects edits outside the approved allow/deny scope, applies the Worker's structured file changes, and runs the step's deterministic verification command. A step is never marked complete until verification exits 0. Parallel execution, advanced skill loading, and broader Worker tool access are deferred.
 
 ## Terminology
 

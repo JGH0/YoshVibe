@@ -5,7 +5,8 @@
 
 use std::fmt::Write as _;
 
-use crate::model::{ContextRef, PlanningResult};
+use crate::conductor::StepExecution;
+use crate::model::{ContextRef, PlanningResult, WorkerStatus};
 
 /// Format a Manager planning result for terminal display.
 pub fn format_planning_result(result: &PlanningResult) -> String {
@@ -62,6 +63,9 @@ pub fn format_planning_result(result: &PlanningResult) -> String {
                 "         Verification: {}",
                 step.verification_criterion
             );
+            if let Some(command) = &step.verification_command {
+                let _ = writeln!(output, "         Command: {command}");
+            }
             if !step.context_refs.is_empty() {
                 let refs: Vec<String> = step.context_refs.iter().map(format_context_ref).collect();
                 let _ = writeln!(output, "         Context: {}", refs.join("; "));
@@ -107,6 +111,74 @@ pub fn format_planning_result(result: &PlanningResult) -> String {
         );
     }
 
+    output
+}
+
+/// Format the outcome of executing one approved step for terminal display.
+pub fn format_step_execution(execution: &StepExecution) -> String {
+    let mut output = String::new();
+    let _ = writeln!(
+        output,
+        "Step `{}` of plan `{}` v{} (attempt {})",
+        execution.step_id, execution.plan_id, execution.plan_version, execution.attempt
+    );
+    if let Some(result) = &execution.worker_result {
+        let status = match result.status {
+            WorkerStatus::Success => "success",
+            WorkerStatus::Failed => "failed",
+            WorkerStatus::NeedsContext => "needs_context",
+            WorkerStatus::NeedsHuman => "needs_human",
+            WorkerStatus::Blocked => "blocked",
+        };
+        let _ = writeln!(output, "Worker status: {status}");
+        let _ = writeln!(output, "Worker summary: {}", result.summary);
+        if let Some(error) = &result.error {
+            let _ = writeln!(output, "Worker error: {error}");
+        }
+        if let Some(request) = &result.context_request {
+            let _ = writeln!(output, "Context request: {request}");
+        }
+        if let Some(question) = &result.question {
+            let _ = writeln!(output, "Question: {question}");
+        }
+    }
+    if !execution.applied_changes.is_empty() {
+        output.push_str("Applied changes:\n");
+        for change in &execution.applied_changes {
+            let _ = writeln!(
+                output,
+                "  - {} ({:?}, {} bytes)",
+                change.path, change.action, change.bytes_written
+            );
+        }
+    }
+    if let Some(verification) = &execution.verification {
+        let _ = writeln!(
+            output,
+            "Verification: {} (exit code {})",
+            if verification.passed {
+                "PASSED"
+            } else {
+                "FAILED"
+            },
+            verification.exit_code
+        );
+        let _ = writeln!(output, "  Command: {}", verification.command);
+        if !verification.output_tail.trim().is_empty() {
+            output.push_str("  Output tail:\n");
+            for line in verification.output_tail.lines() {
+                let _ = writeln!(output, "    {line}");
+            }
+        }
+    }
+    if let Some(reason) = &execution.failure_reason {
+        let _ = writeln!(output, "Failure: {reason}");
+    }
+    if execution.passed {
+        output.push_str("Result: step completed and verified.\n");
+    } else {
+        output.push_str("Result: step was NOT marked complete.\n");
+    }
     output
 }
 

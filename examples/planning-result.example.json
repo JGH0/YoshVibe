@@ -22,6 +22,7 @@
           "done_when": "The new unit tests pass and existing service tests remain green.",
           "verify": "mechanical",
           "verification_criterion": "Run the focused test suite and require exit code 0.",
+          "verification_command": "pytest tests/test_service.py",
           "depends_on": [],
           "max_retries": 1,
           "scope": {

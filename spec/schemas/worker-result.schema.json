@@ -21,6 +21,14 @@
       "type": "string",
       "minLength": 1
     },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1
+    },
     "status": {
       "enum": [
         "success",
@@ -36,6 +44,29 @@
     },
     "diff": {
       "type": "string"
+    },
+    "changes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "content": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ]
+      }
     },
     "checks_run": {
       "type": "array",

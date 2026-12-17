@@ -314,6 +314,9 @@ pub struct PlanStep {
     pub done_when: String,
     pub verify: VerifyMode,
     pub verification_criterion: String,
+    /// Optional structured shell command the Conductor runs deterministically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_command: Option<String>,
     pub depends_on: Vec<StepId>,
     pub max_retries: u8,
     pub scope: EditScope,
@@ -437,6 +440,18 @@ pub struct CheckRun {
     pub output_tail: String,
 }
 
+/// One machine-checkable file change returned by a Worker.
+///
+/// `content: Some(text)` writes the complete new file contents;
+/// `content: None` deletes the file. Paths are repository-relative and are
+/// validated against the approved edit scope before anything is written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileChange {
+    pub path: String,
+    pub content: Option<String>,
+}
+
 /// Worker-to-Conductor result. A `success` status is not proof of completion.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -445,9 +460,18 @@ pub struct WorkerResult {
     pub plan_id: PlanId,
     pub plan_version: u32,
     pub step_id: StepId,
+    /// Correlates the result to the dispatch's session when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// Correlates the result to the dispatch attempt when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
     pub status: WorkerStatus,
     pub summary: String,
     pub diff: String,
+    /// Structured file changes. Empty when the Worker made no file changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<FileChange>,
     pub checks_run: Vec<CheckRun>,
     pub context_request: Option<String>,
     pub question: Option<String>,
@@ -686,6 +710,9 @@ fn validate_plan(contract: &'static str, plan: &Plan) -> Result<()> {
             "step.verification_criterion",
             &step.verification_criterion,
         )?;
+        if let Some(command) = &step.verification_command {
+            require_blank_free(contract, "step.verification_command", command)?;
+        }
         if step.max_retries > 5 {
             return Err(fail(
                 contract,
@@ -1020,6 +1047,39 @@ impl Contract for WorkerResult {
         require_optional_blank_free(Self::NAME, "question", &self.question)?;
         require_optional_blank_free(Self::NAME, "error", &self.error)?;
 
+        if let Some(session_id) = &self.session_id {
+            if is_blank(session_id.as_str()) {
+                return Err(fail(Self::NAME, "session_id must not be blank"));
+            }
+        }
+        if let Some(attempt) = self.attempt {
+            if attempt == 0 {
+                return Err(fail(Self::NAME, "attempt must be at least 1"));
+            }
+        }
+
+        let mut changed_paths: HashSet<&str> = HashSet::new();
+        for (index, change) in self.changes.iter().enumerate() {
+            let path = change.path.as_str();
+            if is_blank(path) {
+                return Err(fail(
+                    Self::NAME,
+                    format!("changes[{index}].path must not be blank"),
+                ));
+            }
+            if !is_relative_safe_path(path) {
+                return Err(fail(
+                    Self::NAME,
+                    format!(
+                        "changes[{index}].path `{path}` must be a repository-relative path without `..`"
+                    ),
+                ));
+            }
+            if !changed_paths.insert(path) {
+                return Err(fail(Self::NAME, format!("duplicate change path `{path}`")));
+            }
+        }
+
         for (index, check) in self.checks_run.iter().enumerate() {
             require_blank_free(
                 Self::NAME,
@@ -1088,6 +1148,103 @@ impl WorkerResult {
             WorkerStatus::NeedsHuman => "needs_human",
             WorkerStatus::Blocked => "blocked",
         }
+    }
+
+    /// Validate that this result correlates to the exact dispatch it answers.
+    ///
+    /// The session/attempt fields are required by newly produced results but
+    /// remain optional in the schema so older stored events still validate.
+    pub fn validate_for_dispatch(&self, dispatch: &WorkerDispatch) -> Result<()> {
+        if self.task_id != dispatch.task_id {
+            return Err(fail(
+                Self::NAME,
+                format!(
+                    "result task_id `{}` does not match dispatch task_id `{}`",
+                    self.task_id, dispatch.task_id
+                ),
+            ));
+        }
+        if self.plan_id != dispatch.plan_id || self.plan_version != dispatch.plan_version {
+            return Err(fail(
+                Self::NAME,
+                format!(
+                    "result plan `{}` v{} does not match dispatch plan `{}` v{}",
+                    self.plan_id, self.plan_version, dispatch.plan_id, dispatch.plan_version
+                ),
+            ));
+        }
+        if self.step_id != dispatch.step_id {
+            return Err(fail(
+                Self::NAME,
+                format!(
+                    "result step_id `{}` does not match dispatch step_id `{}`",
+                    self.step_id, dispatch.step_id
+                ),
+            ));
+        }
+        if let Some(session_id) = &self.session_id {
+            if *session_id != dispatch.session_id {
+                return Err(fail(
+                    Self::NAME,
+                    format!(
+                        "result session_id `{session_id}` does not match dispatch session_id `{}`",
+                        dispatch.session_id
+                    ),
+                ));
+            }
+        }
+        if let Some(attempt) = self.attempt {
+            if attempt != dispatch.attempt {
+                return Err(fail(
+                    Self::NAME,
+                    format!(
+                        "result attempt {attempt} does not match dispatch attempt {}",
+                        dispatch.attempt
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the result passed protocol correlation and may be logged.
+    pub fn validate_result_for_dispatch(&self, dispatch: &WorkerDispatch) -> Result<()> {
+        self.validate()?;
+        self.validate_for_dispatch(dispatch)
+    }
+}
+
+/// Whether a path is relative and cannot escape its repository root.
+fn is_relative_safe_path(path: &str) -> bool {
+    let path = path.trim();
+    if path.is_empty() || path.starts_with('/') || path.starts_with('\\') {
+        return false;
+    }
+    // Treat backslashes as separators for traversal checks, even on Unix.
+    let normalised = path.replace('\\', "/");
+    let mut has_component = false;
+    for component in normalised.split('/') {
+        match component {
+            "" | "." => continue,
+            ".." => return false,
+            _ => has_component = true,
+        }
+    }
+    has_component
+}
+
+impl PlanStep {
+    /// The deterministic shell command for this step, preferring the
+    /// structured field and falling back to the criterion for older plans.
+    pub fn verification_command(&self) -> Option<&str> {
+        self.verification_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+            .or_else(|| {
+                let criterion = self.verification_criterion.trim();
+                (!criterion.is_empty()).then_some(criterion)
+            })
     }
 }
 

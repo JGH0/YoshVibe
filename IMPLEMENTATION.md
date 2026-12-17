@@ -99,15 +99,43 @@ Configuration is via `.yvibe/config.json`, `OLLAMA_HOST`/`YVIBE_OLLAMA_HOST`,
 `yvibe plan --help`. Explicit `--model`/`--host` flags override the local
 Ollama entry for one run. Worker execution is still deferred to Phase 3.
 
-## Phase 3 — one Worker, one step
+## Phase 3 — one Worker, one step (implemented)
 
-- [ ] Implement Worker model adapter.
-- [ ] Materialise literal context references.
-- [ ] Enforce allow/deny edit scope.
-- [ ] Dispatch a single approved step.
-- [ ] Parse and validate WorkerResult.
-- [ ] Run one deterministic verification command.
-- [ ] Do not mark success until verification passes.
+- [x] Implement Worker model adapter.
+- [x] Materialise literal context references.
+- [x] Enforce allow/deny edit scope.
+- [x] Dispatch a single approved step.
+- [x] Parse and validate WorkerResult.
+- [x] Run one deterministic verification command.
+- [x] Do not mark success until verification passes.
+
+Phase 3 modules and contract updates:
+
+- `src/worker.rs` — model-agnostic `WorkerAdapter`, Ollama and
+  OpenAI-compatible Workers, and a `WorkerRouter` over the configured Worker
+  model chain. Responses are schema-guided JSON with bounded repair attempts.
+- `src/materialize.rs` — literal materialisation of file (with optional line
+  range), symbol, note, and session-artifact references, with symlink/path
+  escape checks and a stable SHA-256 context hash recorded per dispatch.
+- `src/scope.rs` — segment-aware allow/deny glob matching; all Worker file
+  changes are validated before any file is written. Paths are repository
+  relative and symlink escapes are rejected.
+- `src/verify.rs` — runs exactly one deterministic shell command in the
+  repository root with a timeout and bounded output tail.
+- `src/conductor.rs` — `execute_next_step` / `execute_step` dispatch one ready
+  step from the exact approved plan version, persist step states, record
+  context/dispatch/result/verification events, apply scoped changes, and only
+  mark the step complete when verification exits 0. Failures pause the session
+  with concrete evidence instead of marking success.
+- Schema updates: `PlanningResult` steps accept a structured
+  `verification_command`; `WorkerResult` carries optional `session_id`,
+  `attempt`, and a machine-checkable `changes` list of full-file updates or
+  deletions. Legacy fields remain valid.
+- `yvibe plan` executes the approved step by default (`--dry-run` preserves
+  planning-only mode); the chat interface dispatches and reports the result
+  after approval.
+- `tests/execution.rs` — Worker dispatch, scope enforcement, context
+  materialisation, WorkerResult validation, and verification tests.
 
 ## Phase 4 — sequential multi-step execution
 

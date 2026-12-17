@@ -40,7 +40,9 @@ A plan has a stable ID and version. It includes:
 - Retry limit.
 - Assumptions, risks, advantages, disadvantages, and open questions.
 
-Every step must have a checkable completion criterion. A verification mode requiring Manager judgment must state what judgment is required.
+Every step must have a checkable completion criterion and should include a
+structured deterministic `verification_command`. A verification mode requiring
+Manager judgment must state what judgment is required.
 
 ## 5. PlanApproval — Human via Conductor
 
@@ -61,7 +63,12 @@ A Worker reports one of:
 - `needs_human`
 - `blocked`
 
-`needs_human` is routed through the Conductor. The Worker never contacts the human directly.
+Results should carry the dispatch's `session_id` and `attempt` for correlation. A
+successful result supplies its file changes in the structured `changes` list
+(each item is a repository-relative path with complete new contents, or null
+content to delete). Those paths are checked against the approved allow/deny
+edit scope before the Conductor writes anything. `needs_human` is routed
+through the Conductor. The Worker never contacts the human directly.
 
 ## 8. Escalation — Conductor to Manager
 

@@ -28,9 +28,17 @@ pub enum Error {
     #[error("invalid input: {0}")]
     Invalid(String),
 
-    /// The Manager/Worker model adapter failed.
+    /// The Manager model adapter failed.
     #[error("model adapter error: {0}")]
     Manager(String),
+
+    /// The Worker model adapter failed.
+    #[error("worker adapter error: {0}")]
+    Worker(String),
+
+    /// A deterministic verification command failed to run.
+    #[error("verification error: {0}")]
+    Verification(String),
 
     /// A session state transition is not permitted by `spec/STATE_MACHINE.md`.
     #[error("invalid session state transition: {from} -> {to}")]

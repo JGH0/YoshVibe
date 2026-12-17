@@ -23,8 +23,9 @@ use crate::provider::{
     Credentials, ModelCaps, ModelRef, ModelRole, ProjectConfig, ProviderConfig, list_models,
     resolve_api_key,
 };
-use crate::render::format_planning_result;
+use crate::render::{format_planning_result, format_step_execution};
 use crate::state::SessionState;
+use crate::worker::WorkerRouter;
 
 /// A user action from the chat UI.
 #[derive(Debug)]
@@ -253,13 +254,21 @@ impl Engine {
         )
     }
 
+    fn attach_worker(&self, conductor: Conductor<ModelRouter>) -> Result<Conductor<ModelRouter>> {
+        if self.config.models(ModelRole::Worker).is_empty() {
+            return Ok(conductor);
+        }
+        let worker = WorkerRouter::from_config(&self.config, &self.options, &self.credentials)?;
+        Ok(conductor.with_worker(worker))
+    }
+
     fn resume(&mut self, session_id: &SessionId) -> Result<()> {
-        let conductor = Conductor::open(
+        let conductor = self.attach_worker(Conductor::open(
             ProjectPaths::new(&self.project),
             session_id.clone(),
             self.router()?,
-            ExecutionMode::DryRun,
-        )?;
+            ExecutionMode::Execute,
+        )?)?;
 
         if let Some(task) = conductor.session().task()? {
             self.goal = Some(task.text);
@@ -408,15 +417,15 @@ impl Engine {
             SessionState::GatheringContext => self.replan(),
             SessionState::Paused | SessionState::Completed => {
                 self.emit(ChatEvent::Assistant(
-                    "This session is dry-run complete; Worker execution starts in Phase 3. \
-                     Type /new to plan another task, or /quit to exit."
+                    "This session has no further automatic step. Type /status for details or /new \
+                     to plan another task."
                         .to_owned(),
                 ));
                 Ok(())
             }
             SessionState::Executing | SessionState::Verifying | SessionState::Replanning => {
                 self.emit(ChatEvent::Assistant(
-                    "Worker execution is not implemented yet. Type /status for details.".to_owned(),
+                    "The session is in an execution phase. Type /status for details.".to_owned(),
                 ));
                 Ok(())
             }
@@ -436,8 +445,9 @@ impl Engine {
             self.router()?,
             task,
             &self.project,
-            ExecutionMode::DryRun,
+            ExecutionMode::Execute,
         )?;
+        let conductor = self.attach_worker(conductor)?;
 
         self.emit(ChatEvent::Session {
             id: conductor.session().id().to_string(),
@@ -465,9 +475,7 @@ impl Engine {
             return Ok(());
         };
 
-        self.emit(ChatEvent::Status(
-            "collecting project context…".to_owned(),
-        ));
+        self.emit(ChatEvent::Status("collecting project context…".to_owned()));
         let context = self.build_context(&goal)?;
         let revised = self.latest.is_some() || !self.notes.is_empty();
         self.emit(ChatEvent::Status(if revised {
@@ -580,23 +588,56 @@ impl Engine {
         self.emit(ChatEvent::Status(format!(
             "recording approval for plan `{plan_id}` v{version}…"
         )));
-        let conductor = self
-            .conductor
-            .as_mut()
-            .ok_or_else(|| Error::Invalid("session is not initialised".to_owned()))?;
-        conductor.approve(&plan_id, version)?;
+        {
+            let conductor = self
+                .conductor
+                .as_mut()
+                .ok_or_else(|| Error::Invalid("session is not initialised".to_owned()))?;
+            conductor.approve(&plan_id, version)?;
+        }
 
         if let Some(task) = next_worker_task {
             let summary = task.lines().next().unwrap_or(&task).trim();
             self.emit(ChatEvent::Status(format!(
-                "giving worker task to implement: {summary} (dry-run: not dispatched yet)"
+                "dispatching worker to implement: {summary}"
             )));
         }
+        self.emit(ChatEvent::Busy(true));
+        let execution = {
+            let conductor = self
+                .conductor
+                .as_mut()
+                .ok_or_else(|| Error::Invalid("session is not initialised".to_owned()))?;
+            match conductor.execute_next_step() {
+                Ok(execution) => execution,
+                Err(error) => {
+                    self.emit(ChatEvent::Busy(false));
+                    return Err(error);
+                }
+            }
+        };
+        self.emit(ChatEvent::Busy(false));
+        let passed = execution.passed;
+        let state = self
+            .conductor
+            .as_ref()
+            .expect("conductor initialised above")
+            .session()
+            .state();
         self.emit(ChatEvent::Assistant(format!(
-            "Approved plan `{plan_id}` v{version}.\n\n\
-             Dry-run mode: the approval and active plan are recorded, but no Worker is \
-             dispatched. Type /new to plan another task, or /quit to exit."
+            "Approved plan `{plan_id}` v{version}.\n\n{}",
+            format_step_execution(&execution)
         )));
+        if passed && state == SessionState::Completed {
+            self.emit(ChatEvent::Assistant(
+                "Plan completed and verified. Type /new to plan another task, or /quit to exit."
+                    .to_owned(),
+            ));
+        } else if !passed {
+            self.emit(ChatEvent::Assistant(format!(
+                "Session state: {state}. Type /status for details."
+            )));
+        }
         self.send_meta();
         Ok(())
     }
@@ -686,7 +727,9 @@ impl Engine {
             }
             SessionState::Paused | SessionState::Completed => {
                 self.emit(ChatEvent::Assistant(
-                    "This session is dry-run complete. Type /new to plan another task.".to_owned(),
+                    "This session has no further automatic step. Type /status for details or /new \
+                     to plan another task."
+                        .to_owned(),
                 ));
                 Ok(())
             }
@@ -717,6 +760,15 @@ impl Engine {
                 "\nActive plan: {} v{}",
                 plan.plan_id, plan.version
             ));
+            if let Ok(Some(plan_details)) = session.plan_by_ref(plan) {
+                for step in plan_details.steps {
+                    message.push_str(&format!(
+                        "\n  Step {}: {}",
+                        step.id,
+                        session.step_state(&step.id)
+                    ));
+                }
+            }
         } else {
             message.push_str("\nActive plan: none");
         }
@@ -816,7 +868,7 @@ impl Engine {
         self.config.validate()?;
         self.persist_config()?;
 
-        if role == ModelRole::Manager {
+        if matches!(role, ModelRole::Manager | ModelRole::Worker) {
             self.refresh_router()?;
         }
 
@@ -871,9 +923,7 @@ impl Engine {
             None => self.config.caps.context_window,
         };
         if values.len() > 2 {
-            return Err(Error::Invalid(
-                "Usage: /cap <output> [context]".to_owned(),
-            ));
+            return Err(Error::Invalid("Usage: /cap <output> [context]".to_owned()));
         }
         self.set_caps(ModelCaps {
             max_output_tokens,
@@ -902,12 +952,12 @@ impl Engine {
             .id()
             .clone();
 
-        let conductor = Conductor::open(
+        let conductor = self.attach_worker(Conductor::open(
             ProjectPaths::new(&self.project),
             session_id,
             self.router()?,
-            ExecutionMode::DryRun,
-        )?;
+            ExecutionMode::Execute,
+        )?)?;
 
         self.conductor = Some(conductor);
         Ok(())
@@ -1151,8 +1201,14 @@ fn direct_reply(text: &str) -> Option<String> {
 
     let greeting = matches!(
         normalized.as_str(),
-        "hi" | "hello" | "hey" | "yo" | "hiya" | "greetings" | "good morning"
-            | "good afternoon" | "good evening"
+        "hi" | "hello"
+            | "hey"
+            | "yo"
+            | "hiya"
+            | "greetings"
+            | "good morning"
+            | "good afternoon"
+            | "good evening"
     );
     let identity = normalized.contains("who are you")
         || normalized.contains("what are you")
@@ -1176,8 +1232,8 @@ fn direct_reply(text: &str) -> Option<String> {
             "I'm the Conductor of YoshVibe, a hierarchical multi-agent development framework.\n\
              I own the conversation, the session, and repository context. When a task needs a \
              concrete plan, I package only the relevant context and ask the Manager to propose \
-             one; nothing executes until you approve an exact plan version. Workers handle \
-             implementation (Phase 3).\n\n\
+             one; nothing executes until you approve an exact plan version. After approval I \
+             dispatch one Worker for the next approved step and verify its changes.\n\n\
              This was answered locally, without calling the Manager. Use /help to see commands."
                 .to_owned(),
         );
@@ -1208,13 +1264,16 @@ fn direct_reply(text: &str) -> Option<String> {
     if capability_question {
         return Some(
             "Right now I work only through YoshVibe's built-in Conductor features:\n\
-             - reading this repository to package context (file tree and text files)\n\
+             - reading this repository to materialise approved step context\n\
+             - dispatching one Worker for an approved step, enforcing edit scope, applying its \
+               scoped file changes, and running the step's deterministic verification command\n\
              - creating or resuming sessions and recording plans, approvals, changes, and rejections\n\
              - configuring providers, model chains, and token caps (/connect, /models, /cap)\n\
              - session status, plan review, and history commands\n\n\
-             I have no shell, no web access, and no file-editing tools yet. The Manager has no \
-             tools at all — it receives only the context I send. Worker execution and \
-             implementation tools arrive in Phase 3.\n\n\
+             I have no shell beyond running the approved step's deterministic verification \
+             command, and no web access. The Manager has no tools at all — it receives only the \
+             context I send. Workers only see materialised context and have no repository \
+             browsing tools.\n\n\
              This was answered locally, without calling the Manager."
                 .to_owned(),
         );
@@ -1396,8 +1455,8 @@ mod tests {
 
     #[test]
     fn capability_questions_are_answered_locally() {
-        let reply = direct_reply("what tools do you have at your disposal?")
-            .expect("capability reply");
+        let reply =
+            direct_reply("what tools do you have at your disposal?").expect("capability reply");
         assert!(reply.contains("no shell"), "{reply}");
         assert!(reply.contains("Manager has no tools"), "{reply}");
         assert!(direct_reply("can you edit files?").is_some());

@@ -26,8 +26,8 @@ use crate::manager::OllamaConfig;
 use crate::model::{ChatMessage as ModelChatMessage, Role as ModelMessageRole};
 use crate::project::ProjectPaths;
 use crate::provider::{
-    Credentials, ModelCaps, ModelRef, ModelRole, PROVIDER_TEMPLATES, ProjectConfig,
-    ProviderConfig, ProviderKind, valid_id,
+    Credentials, ModelCaps, ModelRef, ModelRole, PROVIDER_TEMPLATES, ProjectConfig, ProviderConfig,
+    ProviderKind, valid_id,
 };
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -948,10 +948,7 @@ impl ChatApp {
                 ),
                 Span::styled(format!("{:<12}", command.name), name_style),
                 Span::styled(
-                    clip(
-                        command.description,
-                        inner.width.saturating_sub(14) as usize,
-                    ),
+                    clip(command.description, inner.width.saturating_sub(14) as usize),
                     Style::default().fg(Color::DarkGray),
                 ),
             ]));

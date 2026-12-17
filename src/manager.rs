@@ -19,8 +19,8 @@ use crate::error::{Error, Result};
 use crate::ids::TaskId;
 use crate::model::{PlanRequest, PlanningResult};
 use crate::provider::{
-    Credentials, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, ModelCaps, ModelRef,
-    ModelRole, ProjectConfig, ProviderConfig, ProviderKind, resolve_api_key,
+    Credentials, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, ModelCaps, ModelRef, ModelRole,
+    ProjectConfig, ProviderConfig, ProviderKind, resolve_api_key,
 };
 
 pub const DEFAULT_OLLAMA_HOST: &str = "http://127.0.0.1:11434";
@@ -407,9 +407,7 @@ pub fn generate_chat_title(
         };
         let label = format!("{}/{}", provider.label, model.model);
         let result = match provider.kind {
-            ProviderKind::Ollama => {
-                title_from_ollama(provider, &model.model, options, &messages)
-            }
+            ProviderKind::Ollama => title_from_ollama(provider, &model.model, options, &messages),
             ProviderKind::OpenAiCompatible => match resolve_api_key(provider, credentials) {
                 Some(api_key) => {
                     title_from_openai(provider, &model.model, &api_key, options, &messages)
@@ -515,7 +513,10 @@ fn title_from_openai(
         })?;
     let status = response.status();
     let text = response.text().map_err(|error| {
-        Error::Manager(format!("could not read `{}` response: {error}", provider.label))
+        Error::Manager(format!(
+            "could not read `{}` response: {error}",
+            provider.label
+        ))
     })?;
     if !status.is_success() {
         return Err(Error::Manager(format!(
@@ -531,7 +532,10 @@ fn title_from_openai(
         ))
     })?;
     let choice = parsed.choices.into_iter().next().ok_or_else(|| {
-        Error::Manager(format!("`{}` returned no completion choices", provider.label))
+        Error::Manager(format!(
+            "`{}` returned no completion choices",
+            provider.label
+        ))
     })?;
     let content = choice.message.content;
     if content.trim().is_empty() {
@@ -877,6 +881,18 @@ struct ChatResponseMessage {
     content: String,
 }
 
+pub(crate) fn normalize_host_for_worker(host: &str) -> String {
+    normalize_host(host)
+}
+
+pub(crate) fn extract_json_for_worker(content: &str) -> String {
+    extract_json(content)
+}
+
+pub(crate) fn truncate_for_error_for_worker(text: &str, max: usize) -> String {
+    truncate_for_error(text, max)
+}
+
 const SYSTEM_PROMPT: &str = r#"You are the Manager in YoshVibe, a hierarchical multi-agent development framework.
 You plan; you do not implement. You have no tools, no shell, no filesystem, and no repository access. Use only the context supplied by the Conductor. Never invent files, symbols, or facts that are not supported by the supplied context.
 
@@ -888,7 +904,7 @@ Rules:
 3. Never combine status "insufficient_information" with a non-empty plans array.
 4. Prefer one plan. Return multiple plans only when there are genuinely different viable approaches. Do not manufacture alternatives.
 5. Each plan needs plan_id, version >= 1, title, summary, goal, approach, at least one step, assumptions, risks, advantages, disadvantages, and open_questions.
-6. Each step needs a unique id matching [A-Za-z0-9_-]+, a concrete worker_task, context_refs drawn from the supplied context, a checkable done_when, verify in {mechanical, manager, both}, a verification_criterion, depends_on referencing existing step IDs without cycles, max_retries in 0..=5, and scope with allow_edit and deny_edit.
+6. Each step needs a unique id matching [A-Za-z0-9_-]+, a concrete worker_task, context_refs drawn from the supplied context, a checkable done_when, verify in {mechanical, manager, both}, a verification_criterion, a deterministic shell verification_command that exits 0 only when the step is correct, depends_on referencing existing step IDs without cycles, max_retries in 0..=5, and scope with allow_edit and deny_edit.
 7. Keep each step small enough for one Worker. Do not plan changes outside the declared edit scope.
 8. The result task_id must equal the supplied TASK ID.
 9. Do not add fields that are not in the schema. Every string must be non-blank.
@@ -958,8 +974,9 @@ fn repair_prompt(error: &str, task_id: &TaskId) -> String {
          Return a corrected PlanningResult JSON object only, with task_id \"{task_id}\".\n\
          Remember: status \"plans_proposed\" requires at least one plan and blocker null; \
          status \"insufficient_information\" requires plans [] and recommendation null; \
-         every plan needs at least one step; depends_on must only reference existing step IDs \
-         and must not contain cycles. Do not output prose or markdown."
+         every plan needs at least one step with a non-blank verification_command; depends_on \
+         must only reference existing step IDs and must not contain cycles. Do not output \
+         prose or markdown."
     )
 }
 

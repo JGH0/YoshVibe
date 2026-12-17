@@ -1,36 +1,63 @@
-//! Phase 2 Conductor workflow: plan, approve, request changes, reject.
+//! Conductor workflow: plan, approve, request changes, reject, and execute one
+//! approved Worker step.
 //!
-//! Execution is deliberately absent. `ExecutionMode::DryRun` is the Phase 2
-//! default and refuses every Worker dispatch; approval still records the active
-//! plan and pauses the session so the decision is resumable.
+//! `ExecutionMode::DryRun` records approvals but refuses every Worker dispatch.
+//! `ExecutionMode::Execute` dispatches one ready step from an explicitly
+//! approved plan version through a configured [`WorkerAdapter`], enforces edit
+//! scope, runs the step's deterministic verification command, and only marks
+//! the step complete when verification passes.
 
 use std::path::Path;
 
 use chrono::Utc;
+use serde_json::{Value, json};
 
 use crate::config::ContextPackage;
+use crate::contract::Contract;
 use crate::error::{Error, Result};
-use crate::ids::{PlanId, PlanRef, SessionId};
+use crate::ids::{PlanId, PlanRef, SessionId, StepId};
 use crate::manager::ManagerAdapter;
+use crate::materialize::{context_hash, materialize_context};
 use crate::model::{
-    ApprovalDecision, PlanApproval, PlanRequest, PlanningResult, Task, WorkerDispatch,
+    ApprovalDecision, Plan, PlanApproval, PlanRequest, PlanStep, PlanningResult, Task,
+    WorkerDispatch, WorkerResult, WorkerStatus,
 };
 use crate::project::ProjectPaths;
+use crate::scope::{AppliedChange, apply_changes};
 use crate::session::Session;
-use crate::state::SessionState;
+use crate::state::{SessionState, StepState};
+use crate::verify::{VerificationOptions, VerificationOutcome, run_verification};
+use crate::worker::WorkerAdapter;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionMode {
     /// Approve plans and record them, but never dispatch a Worker.
     DryRun,
-    /// Reserved for Phase 3. A real Worker adapter is not implemented yet.
+    /// Dispatch one approved Worker step and verify it deterministically.
     Execute,
+}
+
+/// Evidence and outcome of executing one approved plan step.
+#[derive(Clone, Debug)]
+pub struct StepExecution {
+    pub plan_id: PlanId,
+    pub plan_version: u32,
+    pub step_id: StepId,
+    pub attempt: u32,
+    pub context_hash: Option<String>,
+    pub worker_result: Option<WorkerResult>,
+    pub verification: Option<VerificationOutcome>,
+    pub applied_changes: Vec<AppliedChange>,
+    pub passed: bool,
+    pub failure_reason: Option<String>,
 }
 
 pub struct Conductor<M: ManagerAdapter> {
     session: Session,
     manager: M,
     mode: ExecutionMode,
+    worker: Option<Box<dyn WorkerAdapter>>,
+    verification_options: VerificationOptions,
 }
 
 impl<M: ManagerAdapter> Conductor<M> {
@@ -39,7 +66,28 @@ impl<M: ManagerAdapter> Conductor<M> {
             session,
             manager,
             mode,
+            worker: None,
+            verification_options: VerificationOptions::default(),
         }
+    }
+
+    /// Attach the Worker adapter used for execution.
+    pub fn with_worker(mut self, worker: impl WorkerAdapter + 'static) -> Self {
+        self.worker = Some(Box::new(worker));
+        self
+    }
+
+    /// Replace the Worker adapter used for execution.
+    pub fn set_worker(&mut self, worker: impl WorkerAdapter + 'static) {
+        self.worker = Some(Box::new(worker));
+    }
+
+    pub fn has_worker(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    pub fn set_verification_options(&mut self, options: VerificationOptions) {
+        self.verification_options = options;
     }
 
     /// Create a new session and record the task.
@@ -170,6 +218,7 @@ impl<M: ManagerAdapter> Conductor<M> {
             plan_id: plan_id.clone(),
             version,
         }))?;
+        self.session.clear_steps()?;
         self.session.transition(SessionState::Executing)?;
 
         if self.mode == ExecutionMode::DryRun {
@@ -253,16 +302,405 @@ impl<M: ManagerAdapter> Conductor<M> {
         Ok(approval)
     }
 
-    /// Phase 2 guard: dry-run never dispatches a Worker.
-    pub fn dispatch_worker(&mut self, _dispatch: &WorkerDispatch) -> Result<()> {
+    /// Validate and record a Worker dispatch for an approved step.
+    ///
+    /// Dry-run never dispatches a Worker. Actual execution goes through
+    /// [`Conductor::execute_next_step`] or [`Conductor::execute_step`], which
+    /// also calls the Worker adapter, applies scoped changes, and verifies.
+    pub fn dispatch_worker(&mut self, dispatch: &WorkerDispatch) -> Result<()> {
         match self.mode {
             ExecutionMode::DryRun => Err(Error::Invalid(
                 "dry-run mode forbids Worker dispatch".to_owned(),
             )),
-            ExecutionMode::Execute => Err(Error::Invalid(
-                "Worker execution is not implemented in Phase 2".to_owned(),
-            )),
+            ExecutionMode::Execute => {
+                self.validate_dispatch(dispatch)?;
+                self.session.record_worker_dispatch(dispatch)?;
+                Ok(())
+            }
         }
+    }
+
+    /// Execute the next ready step of the active approved plan (one Worker,
+    /// one step). Dependencies must already be complete.
+    pub fn execute_next_step(&mut self) -> Result<StepExecution> {
+        self.execute_step_inner(None)
+    }
+
+    /// Execute one specific step of the active approved plan.
+    pub fn execute_step(&mut self, step_id: &StepId) -> Result<StepExecution> {
+        self.execute_step_inner(Some(step_id))
+    }
+
+    fn execute_step_inner(&mut self, requested: Option<&StepId>) -> Result<StepExecution> {
+        if self.mode == ExecutionMode::DryRun {
+            return Err(Error::Invalid(
+                "dry-run mode forbids Worker dispatch".to_owned(),
+            ));
+        }
+        if self.worker.is_none() {
+            return Err(Error::Invalid(
+                "no Worker adapter is configured; attach one with with_worker/set_worker"
+                    .to_owned(),
+            ));
+        }
+        if self.session.state() != SessionState::Executing {
+            return Err(Error::Invalid(format!(
+                "cannot execute a step while session is {}",
+                self.session.state()
+            )));
+        }
+
+        let task_id = self
+            .session
+            .task_id()
+            .cloned()
+            .ok_or_else(|| Error::Invalid("session has no active task".to_owned()))?;
+        let task = self
+            .session
+            .task()?
+            .ok_or_else(|| Error::Invalid("session has no recorded task".to_owned()))?;
+        let active = self
+            .session
+            .active_plan()
+            .cloned()
+            .ok_or_else(|| Error::Invalid("session has no approved plan".to_owned()))?;
+        if !self.session.has_approval(&active)? {
+            return Err(Error::Invalid(format!(
+                "plan `{}` v{} has no recorded approval",
+                active.plan_id, active.version
+            )));
+        }
+        let plan = self.session.plan_by_ref(&active)?.ok_or_else(|| {
+            Error::Invalid(format!(
+                "active plan `{}` v{} is not in the latest planning result",
+                active.plan_id, active.version
+            ))
+        })?;
+
+        let step = select_step(&plan, &self.session, requested)?;
+        for dependency in &step.depends_on {
+            if self.session.step_state(dependency) != StepState::Completed {
+                return Err(Error::Invalid(format!(
+                    "step `{}` depends on `{dependency}`, which is not complete",
+                    step.id
+                )));
+            }
+        }
+
+        let current_step_state = self.session.step_state(&step.id);
+        match current_step_state {
+            StepState::Pending => self.session.transition_step(&step.id, StepState::Ready)?,
+            StepState::Ready => {}
+            other => {
+                return Err(Error::Invalid(format!(
+                    "step `{}` is {other} and cannot be dispatched",
+                    step.id
+                )));
+            }
+        }
+
+        let command = step
+            .verification_command()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "step `{}` has no deterministic verification command",
+                    step.id
+                ))
+            })?;
+
+        let events = self.session.events()?;
+        let context = materialize_context(Path::new(&task.repo_root), &step.context_refs, &events)?;
+        let hash = context_hash(&context)?;
+        let item_hashes: Vec<Value> = context
+            .iter()
+            .map(|item| {
+                Ok(json!({
+                    "kind": item.kind,
+                    "ref": item.reference,
+                    "path": item.path,
+                    "name": item.name,
+                    "lines": item.lines,
+                    "hash": context_hash(std::slice::from_ref(item))?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.session.record_context_added(json!({
+            "plan_id": active.plan_id.clone(),
+            "plan_version": active.version,
+            "step_id": step.id.clone(),
+            "context_hash": hash.clone(),
+            "items": item_hashes,
+        }))?;
+
+        let attempt = self.session.next_attempt(&step.id)?;
+        let dispatch = WorkerDispatch {
+            task_id: task_id.clone(),
+            session_id: self.session.id().clone(),
+            plan_id: active.plan_id.clone(),
+            plan_version: active.version,
+            step_id: step.id.clone(),
+            attempt,
+            worker_task: step.worker_task.clone(),
+            context,
+            done_when: step.done_when.clone(),
+            verification_criterion: step.verification_criterion.clone(),
+            scope: step.scope.clone(),
+        };
+        self.validate_dispatch(&dispatch)?;
+        dispatch.validate()?;
+
+        self.session
+            .transition_step(&step.id, StepState::Dispatched)?;
+        self.session.record_worker_dispatch(&dispatch)?;
+
+        let mut execution = StepExecution {
+            plan_id: active.plan_id.clone(),
+            plan_version: active.version,
+            step_id: step.id.clone(),
+            attempt,
+            context_hash: Some(hash),
+            worker_result: None,
+            verification: None,
+            applied_changes: Vec::new(),
+            passed: false,
+            failure_reason: None,
+        };
+
+        let worker_result = {
+            let worker = self.worker.as_ref().expect("worker checked above");
+            worker.execute(&dispatch)
+        };
+        let worker_result = match worker_result {
+            Ok(result) => result,
+            Err(error) => {
+                let reason = format!("Worker adapter failed: {error}");
+                self.fail_dispatched_step(&step.id, &reason)?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = worker_result.validate_result_for_dispatch(&dispatch) {
+            let reason = format!("WorkerResult rejected: {error}");
+            self.fail_dispatched_step(&step.id, &reason)?;
+            return Err(error);
+        }
+        self.session.record_worker_result(&worker_result)?;
+        execution.worker_result = Some(worker_result.clone());
+
+        if worker_result.status != WorkerStatus::Success {
+            let reason = match worker_result.status {
+                WorkerStatus::NeedsContext => format!(
+                    "Worker needs context: {}",
+                    worker_result
+                        .context_request
+                        .as_deref()
+                        .unwrap_or("(unspecified)")
+                ),
+                WorkerStatus::NeedsHuman => format!(
+                    "Worker needs human input: {}",
+                    worker_result.question.as_deref().unwrap_or("(unspecified)")
+                ),
+                WorkerStatus::Failed => format!(
+                    "Worker failed: {}",
+                    worker_result.error.as_deref().unwrap_or("(unspecified)")
+                ),
+                WorkerStatus::Blocked => format!(
+                    "Worker blocked: {}",
+                    worker_result.error.as_deref().unwrap_or("(unspecified)")
+                ),
+                WorkerStatus::Success => unreachable!(),
+            };
+            if worker_result.status == WorkerStatus::NeedsContext {
+                self.session
+                    .transition_step(&step.id, StepState::NeedsContext)?;
+            } else {
+                self.session.transition_step(&step.id, StepState::Failed)?;
+            }
+            self.session.pause(reason.clone())?;
+            execution.failure_reason = Some(reason);
+            return Ok(execution);
+        }
+
+        // A Worker `success` is not proof of completion: verify scope and run
+        // the deterministic command before marking the step complete.
+        self.session.transition(SessionState::Verifying)?;
+        self.session
+            .transition_step(&step.id, StepState::Verifying)?;
+
+        match apply_changes(
+            Path::new(&task.repo_root),
+            &step.scope,
+            &worker_result.changes,
+        ) {
+            Ok(applied) => execution.applied_changes = applied,
+            Err(error) => {
+                let reason = format!("edit scope or file application failed: {error}");
+                self.fail_verifying_step(&execution, &command, &reason)?;
+                execution.failure_reason = Some(reason);
+                return Ok(execution);
+            }
+        }
+
+        let outcome = match run_verification(
+            Path::new(&task.repo_root),
+            &command,
+            &self.verification_options,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let reason = error.to_string();
+                self.fail_verifying_step(&execution, &command, &reason)?;
+                execution.failure_reason = Some(reason);
+                return Ok(execution);
+            }
+        };
+
+        self.session.record_verification_result(json!({
+            "plan_id": execution.plan_id.clone(),
+            "plan_version": execution.plan_version,
+            "step_id": execution.step_id.clone(),
+            "attempt": execution.attempt,
+            "command": outcome.command.clone(),
+            "exit_code": outcome.exit_code,
+            "passed": outcome.passed,
+            "timed_out": outcome.timed_out,
+            "output_tail": outcome.output_tail.clone(),
+            "applied_changes": execution.applied_changes.clone(),
+        }))?;
+        execution.verification = Some(outcome.clone());
+
+        if !outcome.passed {
+            let reason = if outcome.timed_out {
+                format!("verification command timed out: {}", outcome.command)
+            } else {
+                format!(
+                    "verification command failed with exit code {}: {}",
+                    outcome.exit_code, outcome.command
+                )
+            };
+            self.session.transition_step(&step.id, StepState::Failed)?;
+            self.session.pause(reason.clone())?;
+            execution.failure_reason = Some(reason);
+            return Ok(execution);
+        }
+
+        self.session
+            .transition_step(&step.id, StepState::Completed)?;
+        let all_complete = plan
+            .steps
+            .iter()
+            .all(|step| self.session.step_state(&step.id) == StepState::Completed);
+        if all_complete {
+            self.session.complete()?;
+        } else {
+            self.session.transition(SessionState::Executing)?;
+        }
+        execution.passed = true;
+        Ok(execution)
+    }
+
+    fn validate_dispatch(&self, dispatch: &WorkerDispatch) -> Result<()> {
+        dispatch.validate()?;
+        if self.session.state() != SessionState::Executing {
+            return Err(Error::Invalid(format!(
+                "cannot dispatch a Worker while session is {}",
+                self.session.state()
+            )));
+        }
+        let task_id = self
+            .session
+            .task_id()
+            .ok_or_else(|| Error::Invalid("session has no active task".to_owned()))?;
+        if dispatch.task_id != *task_id {
+            return Err(Error::Invalid(format!(
+                "dispatch task_id `{}` does not match session task `{task_id}`",
+                dispatch.task_id
+            )));
+        }
+        if dispatch.session_id != *self.session.id() {
+            return Err(Error::Invalid(format!(
+                "dispatch session_id `{}` does not match session `{}`",
+                dispatch.session_id,
+                self.session.id()
+            )));
+        }
+        let active = self.session.active_plan().ok_or_else(|| {
+            Error::Invalid("no approved plan is active; refuse Worker dispatch".to_owned())
+        })?;
+        if dispatch.plan_id != active.plan_id || dispatch.plan_version != active.version {
+            return Err(Error::Invalid(format!(
+                "dispatch plan `{}` v{} does not match approved plan `{}` v{}",
+                dispatch.plan_id, dispatch.plan_version, active.plan_id, active.version
+            )));
+        }
+        if !self.session.has_approval(active)? {
+            return Err(Error::Invalid(format!(
+                "plan `{}` v{} has no recorded approval",
+                active.plan_id, active.version
+            )));
+        }
+        let plan = self.session.plan_by_ref(active)?.ok_or_else(|| {
+            Error::Invalid("approved plan is not present in the latest planning result".to_owned())
+        })?;
+        let step = plan
+            .steps
+            .iter()
+            .find(|step| step.id == dispatch.step_id)
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "step `{}` is not part of approved plan `{}` v{}",
+                    dispatch.step_id, active.plan_id, active.version
+                ))
+            })?;
+        if dispatch.worker_task != step.worker_task
+            || dispatch.done_when != step.done_when
+            || dispatch.verification_criterion != step.verification_criterion
+            || dispatch.scope != step.scope
+        {
+            return Err(Error::Invalid(
+                "dispatch does not match the approved step task, criteria, or edit scope"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn fail_dispatched_step(&mut self, step_id: &StepId, reason: &str) -> Result<()> {
+        if self.session.step_state(step_id) == StepState::Dispatched {
+            self.session.transition_step(step_id, StepState::Failed)?;
+        }
+        if self.session.state() == SessionState::Executing {
+            self.session.pause(reason.to_owned())?;
+        }
+        Ok(())
+    }
+
+    fn fail_verifying_step(
+        &mut self,
+        execution: &StepExecution,
+        command: &str,
+        reason: &str,
+    ) -> Result<()> {
+        self.session.record_verification_result(json!({
+            "plan_id": execution.plan_id.clone(),
+            "plan_version": execution.plan_version,
+            "step_id": execution.step_id.clone(),
+            "attempt": execution.attempt,
+            "command": command,
+            "exit_code": -1,
+            "passed": false,
+            "timed_out": false,
+            "output_tail": reason,
+            "applied_changes": execution.applied_changes.clone(),
+        }))?;
+        if self.session.step_state(&execution.step_id) == StepState::Verifying {
+            self.session
+                .transition_step(&execution.step_id, StepState::Failed)?;
+        }
+        if self.session.state() == SessionState::Verifying {
+            self.session.pause(reason.to_owned())?;
+        }
+        Ok(())
     }
 
     fn require_proposed_plan(&self, plan_id: &PlanId, version: u32) -> Result<()> {
@@ -289,5 +727,50 @@ impl<M: ManagerAdapter> Conductor<M> {
         }
 
         Ok(())
+    }
+}
+
+fn select_step<'a>(
+    plan: &'a Plan,
+    session: &Session,
+    requested: Option<&StepId>,
+) -> Result<&'a PlanStep> {
+    if let Some(step_id) = requested {
+        return plan
+            .steps
+            .iter()
+            .find(|step| step.id == *step_id)
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "step `{step_id}` is not part of plan `{}` v{}",
+                    plan.plan_id, plan.version
+                ))
+            });
+    }
+
+    for step in &plan.steps {
+        let state = session.step_state(&step.id);
+        let pending = matches!(state, StepState::Pending | StepState::Ready);
+        let deps_complete = step
+            .depends_on
+            .iter()
+            .all(|dependency| session.step_state(dependency) == StepState::Completed);
+        if pending && deps_complete {
+            return Ok(step);
+        }
+    }
+
+    if plan
+        .steps
+        .iter()
+        .all(|step| session.step_state(&step.id) == StepState::Completed)
+    {
+        Err(Error::Invalid(
+            "all steps in the active plan are already complete".to_owned(),
+        ))
+    } else {
+        Err(Error::Invalid(
+            "no step is ready; complete pending dependencies first".to_owned(),
+        ))
     }
 }

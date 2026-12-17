@@ -129,7 +129,7 @@ impl ModelRole {
         match self {
             Self::Conductor => "context packaging and coordination (future)",
             Self::Manager => "planning and replanning",
-            Self::Worker => "implementation (Phase 3)",
+            Self::Worker => "scoped implementation",
         }
     }
 }
@@ -794,18 +794,22 @@ mod tests {
         assert_eq!(config.caps.context_window, 32768);
 
         let mut config = config;
-        assert!(config
-            .set_caps(ModelCaps {
-                max_output_tokens: 0,
-                context_window: 32768,
-            })
-            .is_err());
-        assert!(config
-            .set_caps(ModelCaps {
-                max_output_tokens: 40000,
-                context_window: 32768,
-            })
-            .is_err());
+        assert!(
+            config
+                .set_caps(ModelCaps {
+                    max_output_tokens: 0,
+                    context_window: 32768,
+                })
+                .is_err()
+        );
+        assert!(
+            config
+                .set_caps(ModelCaps {
+                    max_output_tokens: 40000,
+                    context_window: 32768,
+                })
+                .is_err()
+        );
         assert_eq!(config.caps, ModelCaps::default());
 
         config
