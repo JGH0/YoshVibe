@@ -25,6 +25,7 @@ use crate::provider::{
 };
 use crate::render::{format_planning_result, format_step_execution};
 use crate::state::SessionState;
+use crate::usage::{ContextStats, UsageSummary};
 use crate::worker::WorkerRouter;
 
 /// A user action from the chat UI.
@@ -89,11 +90,10 @@ pub enum ChatEvent {
     },
     /// A provider model list could not be loaded.
     ModelsFailed { provider: String, error: String },
-    /// Token usage update from a model call.
+    /// Full session token/cost usage and context-package snapshot.
     TokenUsage {
-        role: ModelRole,
-        input_tokens: u32,
-        output_tokens: u32,
+        usage: UsageSummary,
+        context: ContextStats,
     },
     /// Request to compact the chat session.
     Compact { keep_first: usize, keep_last: usize },
@@ -314,8 +314,19 @@ impl Engine {
 
         self.conductor = Some(conductor);
         self.title_started = true;
+        self.emit_usage_snapshot();
         self.send_meta();
         Ok(())
+    }
+
+    fn emit_usage_snapshot(&self) {
+        if let Some(conductor) = &self.conductor {
+            let session = conductor.session();
+            self.emit(ChatEvent::TokenUsage {
+                usage: session.usage_summary().clone(),
+                context: session.context_stats(),
+            });
+        }
     }
 
     fn maybe_generate_title(&mut self, text: &str) {
@@ -387,6 +398,15 @@ impl Engine {
 
         if text == "/status" {
             return self.status();
+        }
+        if text == "/audit" {
+            let session = self
+                .conductor
+                .as_ref()
+                .expect("conductor checked above")
+                .session();
+            self.emit(ChatEvent::Assistant(session.audit_report()?));
+            return Ok(());
         }
         if text == "/plan" {
             return self.show_plan();
@@ -543,6 +563,7 @@ impl Engine {
             Ok(result) => result,
             Err(error) => {
                 self.emit(ChatEvent::Busy(false));
+                self.emit_usage_snapshot();
                 return Err(error);
             }
         };
@@ -551,14 +572,7 @@ impl Engine {
         self.latest = Some(result.clone());
         self.emit(ChatEvent::Assistant(format_planning_result(&result)));
         self.emit(ChatEvent::Assistant(review_hint(&result)));
-        // Emit estimated token usage for the Manager
-        let prompt_tokens = estimate_prompt_tokens(&goal, &context);
-        let response_tokens = estimate_response_tokens(&result);
-        self.emit(ChatEvent::TokenUsage {
-            role: ModelRole::Manager,
-            input_tokens: prompt_tokens,
-            output_tokens: response_tokens,
-        });
+        self.emit_usage_snapshot();
         self.send_meta();
         Ok(())
     }
@@ -657,11 +671,13 @@ impl Engine {
                 Ok(executions) => executions,
                 Err(error) => {
                     self.emit(ChatEvent::Busy(false));
+                    self.emit_usage_snapshot();
                     return Err(error);
                 }
             }
         };
         self.emit(ChatEvent::Busy(false));
+        self.emit_usage_snapshot();
         let passed = executions.iter().all(|execution| execution.passed);
         let state = self
             .conductor
@@ -849,11 +865,13 @@ impl Engine {
                 Ok(executions) => executions,
                 Err(error) => {
                     self.emit(ChatEvent::Busy(false));
+                    self.emit_usage_snapshot();
                     return Err(error);
                 }
             }
         };
         self.emit(ChatEvent::Busy(false));
+        self.emit_usage_snapshot();
         let state = self
             .conductor
             .as_ref()
@@ -943,6 +961,18 @@ impl Engine {
             "\nCaps: output {} tokens per attempt, context window {} tokens",
             self.options.num_predict, self.options.num_ctx
         ));
+        message.push_str("\n\nToken usage:\n");
+        message.push_str(&session.usage_summary().render());
+        message.push_str("\nContext packages:\n");
+        message.push_str(
+            &session
+                .context_stats()
+                .render(session.context_measurements()),
+        );
+        if let Ok(entries) = session.audit_entries() {
+            message.push_str("\nAudit:\n");
+            message.push_str(&crate::audit::format_audit_entries(&entries));
+        }
         message.push_str("\n\nModels:");
         for role in [ModelRole::Manager, ModelRole::Worker] {
             let chain = self
@@ -1341,7 +1371,8 @@ Commands:
   /connect              Add or update a model provider
   /cap [output] [ctx]   Set output-token and context-window caps
   /compaction           Compact chat history (keep first 2, last 3 messages)
-  /status               Show session state and active plan
+  /status               Show session state, usage, context sizes, and audit
+  /audit                Show plan-decision and scope-enforcement audit output
   /new                  Start a new session
   /quit                 Exit
 
@@ -1483,55 +1514,6 @@ fn fallback_title(text: &str) -> String {
         clipped.push('…');
     }
     clipped
-}
-
-/// Rough token estimation (approx 4 chars per token for English).
-fn estimate_prompt_tokens(goal: &str, context: &ContextPackage) -> u32 {
-    let mut total = goal.len();
-    for item in &context.items {
-        total += item.content.len();
-    }
-    for c in &context.constraints {
-        total += c.len();
-    }
-    // System prompt + schema overhead
-    total += 3000;
-    (total / 4) as u32
-}
-
-/// Rough token estimation for planning response.
-fn estimate_response_tokens(result: &PlanningResult) -> u32 {
-    let mut total = 0;
-    for plan in &result.plans {
-        total += plan.title.len();
-        total += plan.summary.len();
-        total += plan.goal.len();
-        total += plan.approach.len();
-        for step in &plan.steps {
-            total += step.worker_task.len();
-            total += step.done_when.len();
-            total += step.verification_criterion.len();
-        }
-        total += plan.assumptions.iter().map(|s| s.len()).sum::<usize>();
-        total += plan.risks.iter().map(|s| s.len()).sum::<usize>();
-        total += plan.advantages.iter().map(|s| s.len()).sum::<usize>();
-        total += plan.disadvantages.iter().map(|s| s.len()).sum::<usize>();
-        for q in &plan.open_questions {
-            total += q.text.len();
-        }
-    }
-    if let Some(rec) = &result.recommendation {
-        total += rec.reasoning.len();
-    }
-    total += result
-        .missing_information
-        .iter()
-        .map(|s| s.len())
-        .sum::<usize>();
-    if let Some(b) = &result.blocker {
-        total += b.len();
-    }
-    (total / 4) as u32
 }
 
 #[cfg(test)]

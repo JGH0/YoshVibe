@@ -23,6 +23,7 @@
 - `spec/schemas/task.schema.json`
 - `spec/schemas/worker-dispatch.schema.json`
 - `spec/schemas/worker-result.schema.json`
+- `src/audit.rs`
 - `src/bin/yvibe.rs`
 - `src/chat/engine.rs`
 - `src/chat/mod.rs`
@@ -44,12 +45,14 @@
 - `src/scope.rs`
 - `src/session.rs`
 - `src/state.rs`
+- `src/usage.rs`
 - `src/verify.rs`
 - `src/worker.rs`
 - `tests/conductor.rs`
 - `tests/context.rs`
 - `tests/contracts.rs`
 - `tests/execution.rs`
+- `tests/phase6.rs`
 - `tests/replanning.rs`
 - `tests/session_log.rs`
 - `tests/state_machine.rs`

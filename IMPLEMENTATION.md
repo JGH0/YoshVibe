@@ -195,13 +195,40 @@ Phase 5 additions:
   completed-step preservation, human question pause/resume, manual pause/resume,
   and summary/state restoration.
 
-## Phase 6 — quality and cost controls
+## Phase 6 — quality and cost controls (implemented)
 
-- [ ] Track token usage and cost by role and session.
-- [ ] Track context-package sizes.
-- [ ] Measure whether context curation saves tokens overall.
-- [ ] Add adversarial tests for prompt injection in repository/tool content.
-- [ ] Add audit output for plan approvals and scope enforcement.
+- [x] Track token usage and cost by role and session.
+- [x] Track context-package sizes.
+- [x] Measure whether context curation saves tokens overall.
+- [x] Add adversarial tests for prompt injection in repository/tool content.
+- [x] Add audit output for plan approvals and scope enforcement.
+
+Phase 6 additions:
+
+- `src/usage.rs` — `CallUsage`, `UsageSummary` by role, context-package
+  measurements with full-repository baseline tokens and savings percentages.
+  Model adapters report provider token counts when available (Ollama
+  `prompt_eval_count`/`eval_count` and OpenAI-compatible `usage`) and fall back
+  to deterministic byte estimates. `ModelRouter`/`WorkerRouter` attribute
+  tokens, models, and preset-based costs per role.
+- `src/audit.rs` — stable human-readable and JSON audit entries derived from
+  plan-decision events and scope-enforcement data attached to verification
+  results.
+- `src/session.rs` — per-session usage and context measurements persisted in
+  `state.json`, rendered in `summary.md`, plus usage/context/audit query APIs.
+- `src/conductor.rs` — records Manager and Worker usage, measures manager
+  packages and worker dispatches against a full-repository baseline, and
+  records per-change allowed/denied scope decisions (including rejected
+  changes with no files written).
+- `src/manager.rs` and `src/worker.rs` — tracked adapter methods, actual token
+  extraction from provider responses, and explicit trust-boundary framing with
+  escaped delimiters around untrusted repository/tool context.
+- `src/bin/yvibe.rs` — `yvibe show` prints usage, context-size savings, and
+  audit output; `yvibe audit [--json] SESSION_ID` emits the audit report.
+- `tests/phase6.rs` — token/cost tracking and persistence, estimated fallback
+  usage, provider pricing, context size/savings measurement, repository and
+  verification-output prompt-injection adversarial tests, and audit output
+  tests.
 
 ## Deferred
 

@@ -29,24 +29,9 @@ use crate::provider::{
     Credentials, ModelCaps, ModelRef, ModelRole, PROVIDER_TEMPLATES, ProjectConfig, ProviderConfig,
     ProviderKind, valid_id,
 };
+use crate::usage::ContextStats;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-/// Estimated cost per 1M tokens for common providers (USD).
-/// These are rough estimates and should be updated periodically.
-const COST_PER_1M_INPUT: &[(&str, f64)] = &[
-    ("openrouter", 0.50),
-    ("deepseek", 0.14),
-    ("google-ai", 0.075),
-    ("ollama-local", 0.0),
-];
-
-const COST_PER_1M_OUTPUT: &[(&str, f64)] = &[
-    ("openrouter", 1.50),
-    ("deepseek", 0.28),
-    ("google-ai", 0.30),
-    ("ollama-local", 0.0),
-];
 
 /// Options for the interactive chat command.
 pub struct ChatOptions {
@@ -350,6 +335,8 @@ struct ChatApp {
     overlay: Option<Overlay>,
     /// Token usage for the current session (by role)
     token_usage: BTreeMap<ModelRole, RoleTokenUsage>,
+    /// Context-package size/savings summary for the current session.
+    context_stats: ContextStats,
     /// Current chat session for persistence
     chat_session: Option<ChatSession>,
     /// Project root for chat persistence
@@ -427,6 +414,7 @@ impl ChatApp {
             config,
             overlay: None,
             token_usage,
+            context_stats: ContextStats::default(),
             chat_session,
             project_root,
             context_window,
@@ -581,33 +569,43 @@ impl ChatApp {
                 self.messages.push(ChatMessage::new(Role::Error, text));
                 self.follow = true;
             }
-            ChatEvent::TokenUsage {
-                role,
-                input_tokens,
-                output_tokens,
-            } => {
-                let entry = self.token_usage.entry(role).or_default();
-                entry.input_tokens += input_tokens as u64;
-                entry.output_tokens += output_tokens as u64;
-                entry.call_count += 1;
-                // Persist to chat session if we have one
+            ChatEvent::TokenUsage { usage, context } => {
+                self.token_usage.clear();
+                for (role, role_usage) in &usage.by_role {
+                    self.token_usage.insert(
+                        *role,
+                        RoleTokenUsage {
+                            input_tokens: role_usage.input_tokens,
+                            output_tokens: role_usage.output_tokens,
+                            cost_usd: role_usage.cost_usd,
+                            call_count: role_usage.calls,
+                        },
+                    );
+                }
+                self.context_stats = context;
+                // Persist the current session snapshot to the chat file.
                 if let (Some(session), Some(root)) = (&mut self.chat_session, &self.project_root) {
-                    let message_role = match role {
-                        ModelRole::Conductor => ModelMessageRole::System,
-                        ModelRole::Manager => ModelMessageRole::Assistant,
-                        ModelRole::Worker => ModelMessageRole::Tool,
-                    };
-                    session
-                        .token_usage
-                        .by_role
-                        .entry(message_role)
-                        .or_default()
-                        .add(RoleTokenUsage {
-                            input_tokens: input_tokens as u64,
-                            output_tokens: output_tokens as u64,
-                            cost_usd: 0.0, // Will be recalculated
-                            call_count: 1,
-                        });
+                    let mut chat_usage = crate::context::TokenUsage::default();
+                    for (role, role_usage) in &usage.by_role {
+                        let message_role = match role {
+                            ModelRole::Conductor => ModelMessageRole::System,
+                            ModelRole::Manager => ModelMessageRole::Assistant,
+                            ModelRole::Worker => ModelMessageRole::Tool,
+                        };
+                        chat_usage.by_role.insert(
+                            message_role,
+                            RoleTokenUsage {
+                                input_tokens: role_usage.input_tokens,
+                                output_tokens: role_usage.output_tokens,
+                                cost_usd: role_usage.cost_usd,
+                                call_count: role_usage.calls,
+                            },
+                        );
+                    }
+                    chat_usage.total_input = usage.total_input_tokens;
+                    chat_usage.total_output = usage.total_output_tokens;
+                    chat_usage.total_cost_usd = usage.total_cost_usd;
+                    session.token_usage = chat_usage;
                     let _ = session.save(root);
                 }
             }
@@ -1313,7 +1311,7 @@ impl ChatApp {
         for role in [ModelRole::Conductor, ModelRole::Manager, ModelRole::Worker] {
             if let Some(usage) = self.token_usage.get(&role) {
                 if usage.call_count > 0 || usage.input_tokens > 0 || usage.output_tokens > 0 {
-                    let cost = self.estimate_cost(role, usage);
+                    let cost = usage.cost_usd;
                     total_input += usage.input_tokens;
                     total_output += usage.output_tokens;
                     total_cost += cost;
@@ -1323,7 +1321,7 @@ impl ChatApp {
                             Style::default().fg(Color::Gray),
                         ),
                         Span::raw(format!(
-                            "{} in / {} out ({} calls)  ${:.4}",
+                            "{} in / {} out ({} calls)  ${:.6}",
                             usage.input_tokens, usage.output_tokens, usage.call_count, cost
                         )),
                     ]));
@@ -1335,11 +1333,28 @@ impl ChatApp {
         lines.push(Line::from(vec![
             Span::styled("  Total: ", Style::default().add_modifier(Modifier::BOLD)),
             Span::raw(format!(
-                "{} in / {} out  ${:.4}",
+                "{} in / {} out  ${:.6}",
                 total_input, total_output, total_cost
             )),
         ]));
         lines.push(Line::default());
+
+        if self.context_stats.packages > 0 {
+            lines.push(Line::from(Span::styled(
+                "Context packaging:",
+                Style::default().add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  {} curated / {} baseline tokens · saved {:.1}%",
+                    self.context_stats.estimated_tokens,
+                    self.context_stats.baseline_tokens,
+                    self.context_stats.savings_percent
+                ),
+                Style::default().fg(Color::Cyan),
+            )));
+            lines.push(Line::default());
+        }
 
         // Context window usage
         let used = total_input + total_output;
@@ -1370,31 +1385,6 @@ impl ChatApp {
         }
 
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-    }
-
-    fn estimate_cost(&self, role: ModelRole, usage: &RoleTokenUsage) -> f64 {
-        // Get the primary model for this role to estimate cost
-        let chain = self.config.models(role);
-        if chain.is_empty() {
-            return 0.0;
-        }
-        let primary = &chain[0];
-        let provider = self.config.provider(&primary.provider);
-        let provider_id = provider.map(|p| p.id.as_str()).unwrap_or("");
-
-        let input_cost = COST_PER_1M_INPUT
-            .iter()
-            .find(|(k, _)| *k == provider_id)
-            .map(|(_, v)| *v)
-            .unwrap_or(0.50);
-        let output_cost = COST_PER_1M_OUTPUT
-            .iter()
-            .find(|(k, _)| *k == provider_id)
-            .map(|(_, v)| *v)
-            .unwrap_or(1.50);
-
-        (usage.input_tokens as f64 / 1_000_000.0 * input_cost)
-            + (usage.output_tokens as f64 / 1_000_000.0 * output_cost)
     }
 }
 

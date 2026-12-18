@@ -42,7 +42,7 @@ The Conductor is the single source of truth for conversation history, project co
 
 ## Status and implementation approach
 
-Phases 1–5 are implemented in Rust. Phase 1 provides runtime types mirroring the schemas, two-layer validation (JSON Schema plus semantic rules), an append-only JSONL event log, structured session state, and checked session/step state machines. Phase 2 adds Conductor context packaging, Manager adapters, OpenAI-compatible providers, role-based model chains with fallbacks, and plan approval/change/rejection. Phase 3 adds Worker adapters, literal context materialisation, allow/deny edit-scope enforcement, single-step dispatch, WorkerResult validation, deterministic verification commands, and persistent execution evidence. Phase 4 adds deterministic topological step ordering, sequential execution of ready steps, bounded retries that carry previous failure evidence, and Manager escalation when retries are exhausted. Phase 5 adds evidence-bearing replanning with mandatory reapproval, preservation of valid completed work, pause/resume with pending human questions, and restoration from `summary.md` plus structured state and event-log references. Run `cargo test` to exercise all suites.
+Phases 1–6 are implemented in Rust. Phase 1 provides runtime types mirroring the schemas, two-layer validation (JSON Schema plus semantic rules), an append-only JSONL event log, structured session state, and checked session/step state machines. Phase 2 adds Conductor context packaging, Manager adapters, OpenAI-compatible providers, role-based model chains with fallbacks, and plan approval/change/rejection. Phase 3 adds Worker adapters, literal context materialisation, allow/deny edit-scope enforcement, single-step dispatch, WorkerResult validation, deterministic verification commands, and persistent execution evidence. Phase 4 adds deterministic topological step ordering, sequential execution of ready steps, bounded retries that carry previous failure evidence, and Manager escalation when retries are exhausted. Phase 5 adds evidence-bearing replanning with mandatory reapproval, preservation of valid completed work, pause/resume with pending human questions, and restoration from `summary.md` plus structured state and event-log references. Phase 6 adds per-role/session token and cost tracking, context-package size measurement against a full-repository baseline, prompt-injection trust-boundary defenses and adversarial tests, and audit output for plan approvals/decisions and scope enforcement. Run `cargo test` to exercise all suites.
 
 ```sh
 # Requires a local Ollama server and the model named above.
@@ -59,8 +59,12 @@ cargo run --bin yvibe -- plan --project /path/to/repo --task "Add a feature"
 # Planning only, without dispatching a Worker
 cargo run --bin yvibe -- plan --project /path/to/repo --task "Add a feature" --dry-run
 
-# Inspect a stored session
+# Inspect a stored session (state, usage, context sizes, audit, events)
 cargo run --bin yvibe -- show --project /path/to/repo <session-id>
+
+# Plan-decision and scope-enforcement audit output
+cargo run --bin yvibe -- audit --project /path/to/repo <session-id>
+cargo run --bin yvibe -- audit --project /path/to/repo --json <session-id>
 ```
 
 Inside the chat, describe the task. When plans arrive, type a plan number to approve one, type feedback to request a revision, or use `/reject <reason>`. `/help` lists all commands; `/new` starts another task and `/quit` exits. The Manager runs on a background thread so the chat stays responsive while the local model is thinking.
@@ -93,7 +97,10 @@ The chat interface includes a right-side panel showing:
 - Model chains for all three roles
 - Token usage by role (input/output tokens, call count, estimated cost)
 - Total tokens and cost
+- Curated context tokens versus full-repository baseline and savings percentage
 - Context window usage percentage with a visual progress bar
+
+`sessions/<id>/summary.md` and `yvibe show` also include usage, context-package sizes, and audit output. `yvibe audit` emits plan approvals/changes/rejections and every allowed or denied scope-enforcement decision with event references.
 
 Approving a plan executes ready steps sequentially in deterministic dependency order (v1). For each step the Conductor materialises only the step's literal context, rejects edits outside the approved allow/deny scope, applies the Worker's structured file changes, and runs the step's deterministic verification command. A step is never marked complete until verification exits 0. Failed attempts are retried up to the step's `max_retries`, with the previous failure and verification evidence included in the next dispatch; exhausted retries or blocked Workers record an Escalation and move the session to `REPLANNING`. From `REPLANNING`, the Manager receives the recorded execution evidence and can propose a revised plan, which still requires explicit human approval; unchanged completed steps are preserved and not re-dispatched. Paused sessions can be resumed, pending human questions block resume until answered, and each session writes `summary.md` alongside structured state and the append-only event log for restoration. Parallel execution, advanced skill loading, and broader Worker tool access are deferred.
 

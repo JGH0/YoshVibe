@@ -15,7 +15,7 @@ use yvibe::project::ProjectPaths;
 use yvibe::provider::{Credentials, ModelRole, ProjectConfig};
 use yvibe::render::{format_planning_result, format_step_execution};
 use yvibe::worker::WorkerRouter;
-use yvibe::{Error, PlanId, Session, SessionId};
+use yvibe::{Error, PlanId, Session, SessionId, format_audit_entries, format_audit_report};
 
 fn main() -> ExitCode {
     match run() {
@@ -34,6 +34,7 @@ fn run() -> yvibe::Result<ExitCode> {
         Some("chat") => cmd_chat(&args[1..]),
         Some("plan") => cmd_plan(&args[1..]),
         Some("show") => cmd_show(&args[1..]),
+        Some("audit") => cmd_audit(&args[1..]),
         Some("-h" | "--help" | "help") => {
             print_help();
             Ok(ExitCode::SUCCESS)
@@ -454,6 +455,18 @@ fn cmd_show(rest: &[String]) -> yvibe::Result<ExitCode> {
         present(&result);
     }
 
+    println!("\nToken usage:");
+    print!("{}", session.usage_summary().render());
+    println!("\nContext packages:");
+    print!(
+        "{}",
+        session
+            .context_stats()
+            .render(session.context_measurements())
+    );
+    println!("\nAudit:");
+    print!("{}", format_audit_entries(&session.audit_entries()?));
+
     let events = session.events()?;
     println!("\nEvents: {}", events.len());
     for event in events {
@@ -465,6 +478,53 @@ fn cmd_show(rest: &[String]) -> yvibe::Result<ExitCode> {
         );
     }
 
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_audit(rest: &[String]) -> yvibe::Result<ExitCode> {
+    let mut project = env::current_dir()?;
+    let mut session_id: Option<String> = None;
+    let mut json_output = false;
+
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--project" => project = PathBuf::from(next_value(&mut iter, "--project")?),
+            "--json" => json_output = true,
+            "-h" | "--help" => {
+                print_audit_help();
+                return Ok(ExitCode::SUCCESS);
+            }
+            other if other.starts_with('-') => {
+                return Err(Error::Invalid(format!("unknown option `{other}`")));
+            }
+            other => {
+                if session_id.is_some() {
+                    return Err(Error::Invalid(
+                        "audit accepts exactly one session id".to_owned(),
+                    ));
+                }
+                session_id = Some(other.to_owned());
+            }
+        }
+    }
+
+    let Some(session_id) = session_id else {
+        eprintln!("usage: yvibe audit [--project DIR] [--json] SESSION_ID");
+        return Ok(ExitCode::from(2));
+    };
+
+    let project = std::fs::canonicalize(&project)?;
+    let session = Session::open(
+        ProjectPaths::new(&project),
+        SessionId::from_string(session_id),
+    )?;
+    let entries = session.audit_entries()?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+    } else {
+        print!("{}", format_audit_report(session.id(), &entries));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -530,6 +590,7 @@ Usage:
   yvibe chat [options]        start the interactive chat interface
   yvibe plan [options]        one-shot interactive planning
   yvibe show [--project DIR] SESSION_ID
+  yvibe audit [--project DIR] [--json] SESSION_ID
 
 chat / plan options:
   --project DIR        repository root (default: current directory)
@@ -599,6 +660,17 @@ fn print_show_help() {
         "\
 Usage: yvibe show [--project DIR] SESSION_ID
 
-Open a stored session and print its state, latest planning result, and events."
+Open a stored session and print its state, latest planning result, token usage,
+context-package measurements, audit output, and events."
+    );
+}
+
+fn print_audit_help() {
+    println!(
+        "\
+Usage: yvibe audit [--project DIR] [--json] SESSION_ID
+
+Print plan approvals/decisions and scope-enforcement records for a stored session.
+Use --json for machine-readable audit entries."
     );
 }

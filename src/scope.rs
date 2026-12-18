@@ -186,6 +186,59 @@ pub fn is_path_allowed(scope: &EditScope, path: &str) -> bool {
         .any(|pattern| pattern_matches_path(path, pattern))
 }
 
+/// One per-change scope enforcement decision for audit output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ScopeCheck {
+    pub path: String,
+    pub allowed: bool,
+    pub reason: String,
+}
+
+/// Evaluate every requested change against the approved edit scope without
+/// touching the filesystem. Used to emit complete scope-enforcement audit data
+/// even when a later change is rejected.
+pub fn audit_scope(scope: &EditScope, changes: &[FileChange]) -> Vec<ScopeCheck> {
+    changes
+        .iter()
+        .map(|change| match normalize_relative_path(&change.path) {
+            Err(error) => ScopeCheck {
+                path: change.path.clone(),
+                allowed: false,
+                reason: error.to_string(),
+            },
+            Ok(path) => {
+                let allowed_match = scope
+                    .allow_edit
+                    .iter()
+                    .any(|pattern| pattern_matches_path(&path, pattern));
+                let denied_match = scope
+                    .deny_edit
+                    .iter()
+                    .any(|pattern| pattern_matches_path(&path, pattern));
+                if !allowed_match {
+                    ScopeCheck {
+                        path,
+                        allowed: false,
+                        reason: "outside allow_edit scope".to_owned(),
+                    }
+                } else if denied_match {
+                    ScopeCheck {
+                        path,
+                        allowed: false,
+                        reason: "matches deny_edit scope".to_owned(),
+                    }
+                } else {
+                    ScopeCheck {
+                        path,
+                        allowed: true,
+                        reason: "within approved edit scope".to_owned(),
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
 /// Validate that every change is inside scope. Does not touch the filesystem.
 pub fn validate_changes(scope: &EditScope, changes: &[FileChange]) -> Result<()> {
     for change in changes {

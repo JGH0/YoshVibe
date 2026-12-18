@@ -15,21 +15,23 @@ use std::path::Path;
 use chrono::Utc;
 use serde_json::{Value, json};
 
-use crate::config::ContextPackage;
+use crate::config::{ContextPackage, estimate_repository_tokens};
 use crate::contract::Contract;
 use crate::error::{Error, Result};
 use crate::ids::{PlanId, PlanRef, QuestionId, SessionId, StepId};
 use crate::manager::ManagerAdapter;
 use crate::materialize::{context_hash, materialize_context};
 use crate::model::{
-    ApprovalDecision, DispatchContext, DispatchContextKind, Escalation, EscalationKind,
+    ApprovalDecision, DispatchContext, DispatchContextKind, EditScope, Escalation, EscalationKind,
     HumanQuestion, Plan, PlanApproval, PlanRequest, PlanStep, PlanningResult, SessionEvent, Task,
     WorkerDispatch, WorkerResult, WorkerStatus, ordered_steps,
 };
 use crate::project::ProjectPaths;
-use crate::scope::{AppliedChange, apply_changes};
+use crate::provider::ModelRole;
+use crate::scope::{AppliedChange, ScopeCheck, apply_changes, audit_scope};
 use crate::session::Session;
 use crate::state::{SessionState, StepState};
+use crate::usage::{ContextMeasurement, ContextTarget, estimate_tokens};
 use crate::verify::{VerificationOptions, VerificationOutcome, run_verification};
 use crate::worker::WorkerAdapter;
 
@@ -355,6 +357,20 @@ impl<M: ManagerAdapter> Conductor<M> {
             }
         }
 
+        let task = self
+            .session
+            .task()?
+            .ok_or_else(|| Error::Invalid("session has no recorded task".to_owned()))?;
+        let package_size = context.size();
+        let baseline_tokens = estimate_repository_tokens(Path::new(&task.repo_root)).unwrap_or(0);
+        self.session
+            .record_context_measurement(ContextMeasurement::new(
+                ContextTarget::Manager,
+                package_size.item_count,
+                package_size.bytes,
+                baseline_tokens,
+            ))?;
+
         let mut constraints = context.constraints.clone();
         if let Some(feedback) = self.session.pending_changes_feedback()? {
             constraints.push(format!(
@@ -372,7 +388,10 @@ impl<M: ManagerAdapter> Conductor<M> {
         };
 
         self.session.record_plan_request(&request)?;
-        let result = self.manager.propose(&request)?;
+        let tracked = self.manager.propose_tracked(&request)?;
+        self.session
+            .record_usage(ModelRole::Manager, &tracked.usage)?;
+        let result = tracked.output;
 
         if result.task_id != task_id {
             return Err(Error::Invalid(format!(
@@ -735,6 +754,20 @@ impl<M: ManagerAdapter> Conductor<M> {
                     }))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let context_bytes: usize = context.iter().map(|item| item.content.len()).sum();
+            let context_estimated_tokens = estimate_tokens(context_bytes);
+            let context_baseline_tokens =
+                estimate_repository_tokens(Path::new(&task.repo_root)).unwrap_or(0);
+            self.session.record_context_measurement(
+                ContextMeasurement::new(
+                    ContextTarget::Worker,
+                    context.len(),
+                    context_bytes,
+                    context_baseline_tokens,
+                )
+                .with_plan(active.plan_id.clone(), active.version)
+                .with_step(step.id.clone(), attempt),
+            )?;
             self.session.record_context_added(json!({
                 "plan_id": active.plan_id.clone(),
                 "plan_version": active.version,
@@ -742,6 +775,9 @@ impl<M: ManagerAdapter> Conductor<M> {
                 "attempt": attempt,
                 "context_hash": hash.clone(),
                 "items": item_hashes,
+                "bytes": context_bytes,
+                "estimated_tokens": context_estimated_tokens,
+                "baseline_tokens": context_baseline_tokens,
             }))?;
 
             let dispatch = WorkerDispatch {
@@ -777,12 +813,16 @@ impl<M: ManagerAdapter> Conductor<M> {
                 failure_reason: None,
             };
 
-            let worker_result = {
+            let worker_call = {
                 let worker = self.worker.as_ref().expect("worker checked above");
-                worker.execute(&dispatch)
+                worker.execute_tracked(&dispatch)
             };
-            let worker_result = match worker_result {
-                Ok(result) => result,
+            let worker_result = match worker_call {
+                Ok(tracked) => {
+                    self.session
+                        .record_usage(ModelRole::Worker, &tracked.usage)?;
+                    tracked.output
+                }
                 Err(error) => {
                     let reason = format!("Worker adapter failed: {error}");
                     self.session.transition_step(&step.id, StepState::Failed)?;
@@ -934,6 +974,7 @@ impl<M: ManagerAdapter> Conductor<M> {
             self.session
                 .transition_step(&step.id, StepState::Verifying)?;
 
+            let scope_checks = audit_scope(&step.scope, &worker_result.changes);
             match apply_changes(
                 Path::new(&task.repo_root),
                 &step.scope,
@@ -942,7 +983,8 @@ impl<M: ManagerAdapter> Conductor<M> {
                 Ok(applied) => execution.applied_changes = applied,
                 Err(error) => {
                     let reason = format!("edit scope or file application failed: {error}");
-                    self.fail_verifying_step(&execution, &command, &reason)?;
+                    let scope_payload = scope_audit_payload(&step.scope, &scope_checks, &[]);
+                    self.fail_verifying_step(&execution, &command, &reason, scope_payload)?;
                     execution.failure_reason = Some(reason.clone());
                     let verification = VerificationOutcome {
                         command: command.clone(),
@@ -974,6 +1016,8 @@ impl<M: ManagerAdapter> Conductor<M> {
                     return Ok(execution);
                 }
             }
+            let scope_payload =
+                scope_audit_payload(&step.scope, &scope_checks, &execution.applied_changes);
 
             let outcome = match run_verification(
                 Path::new(&task.repo_root),
@@ -983,7 +1027,7 @@ impl<M: ManagerAdapter> Conductor<M> {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     let reason = error.to_string();
-                    self.fail_verifying_step(&execution, &command, &reason)?;
+                    self.fail_verifying_step(&execution, &command, &reason, scope_payload.clone())?;
                     execution.failure_reason = Some(reason.clone());
                     let verification = VerificationOutcome {
                         command: command.clone(),
@@ -1027,6 +1071,7 @@ impl<M: ManagerAdapter> Conductor<M> {
                 "timed_out": outcome.timed_out,
                 "output_tail": outcome.output_tail.clone(),
                 "applied_changes": execution.applied_changes.clone(),
+                "scope": scope_payload,
             }))?;
             execution.verification = Some(outcome.clone());
 
@@ -1153,6 +1198,7 @@ impl<M: ManagerAdapter> Conductor<M> {
         execution: &StepExecution,
         command: &str,
         reason: &str,
+        scope: Value,
     ) -> Result<()> {
         self.session.record_verification_result(json!({
             "plan_id": execution.plan_id.clone(),
@@ -1165,6 +1211,7 @@ impl<M: ManagerAdapter> Conductor<M> {
             "timed_out": false,
             "output_tail": reason,
             "applied_changes": execution.applied_changes.clone(),
+            "scope": scope,
         }))?;
         if self.session.step_state(&execution.step_id) == StepState::Verifying {
             self.session
@@ -1286,6 +1333,20 @@ impl<M: ManagerAdapter> Conductor<M> {
 
         Ok(())
     }
+}
+
+fn scope_audit_payload(
+    scope: &EditScope,
+    checks: &[ScopeCheck],
+    applied: &[AppliedChange],
+) -> Value {
+    json!({
+        "allowed": checks.iter().all(|check| check.allowed),
+        "allow_edit": scope.allow_edit,
+        "deny_edit": scope.deny_edit,
+        "checks": checks,
+        "applied_changes": applied,
+    })
 }
 
 fn steps_equivalent(old: &PlanStep, new: &PlanStep) -> bool {

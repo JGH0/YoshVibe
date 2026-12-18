@@ -106,7 +106,8 @@ impl ModelRef {
 }
 
 /// A role whose model chain can be configured.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ModelRole {
     /// The Conductor — coordinates the session, packages context, and presents plans.
     Conductor,
@@ -132,6 +133,59 @@ impl ModelRole {
             Self::Worker => "scoped implementation",
         }
     }
+}
+
+/// Approximate token pricing for a provider (USD per one million tokens).
+///
+/// These are rough defaults matching the provider presets; usage is still
+/// recorded in tokens when a provider has no known price.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPricing {
+    pub input_per_million_usd: f64,
+    pub output_per_million_usd: f64,
+}
+
+impl Default for ModelPricing {
+    fn default() -> Self {
+        Self {
+            input_per_million_usd: 0.0,
+            output_per_million_usd: 0.0,
+        }
+    }
+}
+
+impl ModelPricing {
+    pub const fn new(input_per_million_usd: f64, output_per_million_usd: f64) -> Self {
+        Self {
+            input_per_million_usd,
+            output_per_million_usd,
+        }
+    }
+
+    pub fn cost_usd(&self, input_tokens: u64, output_tokens: u64) -> f64 {
+        (input_tokens as f64 / 1_000_000.0 * self.input_per_million_usd)
+            + (output_tokens as f64 / 1_000_000.0 * self.output_per_million_usd)
+    }
+}
+
+/// Pricing defaults for known provider presets.
+pub fn pricing_for_provider_id(id: &str, kind: ProviderKind) -> ModelPricing {
+    match id {
+        "openrouter" => ModelPricing::new(0.50, 1.50),
+        "deepseek" => ModelPricing::new(0.14, 0.28),
+        "google-ai" => ModelPricing::new(0.075, 0.30),
+        "ollama-local" => ModelPricing::default(),
+        _ => match kind {
+            ProviderKind::Ollama => ModelPricing::default(),
+            ProviderKind::OpenAiCompatible => ModelPricing::new(0.50, 1.50),
+        },
+    }
+}
+
+/// Pricing for one configured provider.
+pub fn pricing_for_provider(provider: &ProviderConfig) -> ModelPricing {
+    pricing_for_provider_id(&provider.id, provider.kind)
 }
 
 /// Ordered model chains per role. The first model is primary; the rest are
@@ -365,6 +419,21 @@ impl ProjectConfig {
 
     pub fn set_models(&mut self, role: ModelRole, models: Vec<ModelRef>) {
         self.roles.set(role, models);
+    }
+
+    /// Estimated cost in USD for one model's token counts.
+    pub fn cost_for_model(&self, model: &ModelRef, input_tokens: u64, output_tokens: u64) -> f64 {
+        self.provider(&model.provider)
+            .map(|provider| pricing_for_provider(provider).cost_usd(input_tokens, output_tokens))
+            .unwrap_or(0.0)
+    }
+
+    /// Estimated cost in USD using the primary configured model for a role.
+    pub fn cost_for_role(&self, role: ModelRole, input_tokens: u64, output_tokens: u64) -> f64 {
+        self.models(role)
+            .first()
+            .map(|model| self.cost_for_model(model, input_tokens, output_tokens))
+            .unwrap_or(0.0)
     }
 
     pub fn set_caps(&mut self, caps: ModelCaps) -> Result<()> {

@@ -18,6 +18,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::audit::{AuditEntry, audit_entries, format_audit_entries, format_audit_report};
 use crate::contract::Contract;
 use crate::error::{Error, Result};
 use crate::event_log::EventLog;
@@ -28,13 +29,15 @@ use crate::model::{
     WorkerStatus,
 };
 use crate::project::ProjectPaths;
+use crate::provider::ModelRole;
 use crate::state::{SessionState, StepState};
+use crate::usage::{CallUsage, ContextMeasurement, ContextStats, UsageSummary};
 
 /// Version of the on-disk `state.json` shape.
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 
 /// Structured, resumable session state.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionRecord {
     pub schema_version: u32,
@@ -48,6 +51,12 @@ pub struct SessionRecord {
     /// Latest persisted state for each step of the active plan.
     #[serde(default)]
     pub steps: BTreeMap<StepId, StepState>,
+    /// Aggregated token and cost usage by role for this session.
+    #[serde(default)]
+    pub usage: UsageSummary,
+    /// Measured context-package sizes and naive baselines for this session.
+    #[serde(default)]
+    pub context_measurements: Vec<ContextMeasurement>,
 }
 
 /// A live Conductor session.
@@ -94,6 +103,8 @@ impl Session {
             active_plan: None,
             pending_question: None,
             steps: BTreeMap::new(),
+            usage: UsageSummary::default(),
+            context_measurements: Vec::new(),
         };
 
         let log = EventLog::new(paths.log_path(&session_id));
@@ -209,6 +220,50 @@ impl Session {
 
     pub fn steps(&self) -> &BTreeMap<StepId, StepState> {
         &self.record.steps
+    }
+
+    /// Aggregated token/cost usage for this session, by role.
+    pub fn usage_summary(&self) -> &UsageSummary {
+        &self.record.usage
+    }
+
+    /// Record usage from one model adapter call and persist it with the
+    /// structured session state.
+    pub fn record_usage(&mut self, role: ModelRole, usage: &CallUsage) -> Result<()> {
+        usage.validate()?;
+        self.record.usage.record(role, usage);
+        self.record.updated_at = Utc::now();
+        self.save()
+    }
+
+    /// Context-package measurements recorded during this session.
+    pub fn context_measurements(&self) -> &[ContextMeasurement] {
+        &self.record.context_measurements
+    }
+
+    /// Record one measured context package and persist it.
+    pub fn record_context_measurement(&mut self, measurement: ContextMeasurement) -> Result<()> {
+        measurement.validate()?;
+        self.record.context_measurements.push(measurement);
+        self.record.updated_at = Utc::now();
+        self.save()
+    }
+
+    /// Aggregate context-package sizes and curation savings for this session.
+    pub fn context_stats(&self) -> ContextStats {
+        ContextStats::from_measurements(&self.record.context_measurements)
+    }
+
+    /// Audit entries for plan decisions and scope enforcement, derived from the
+    /// append-only event log.
+    pub fn audit_entries(&self) -> Result<Vec<AuditEntry>> {
+        audit_entries(&self.events()?)
+    }
+
+    /// Plain-text audit report for this session.
+    pub fn audit_report(&self) -> Result<String> {
+        let entries = self.audit_entries()?;
+        Ok(format_audit_report(self.id(), &entries))
     }
 
     /// Reset stored step states when a new plan is approved.
@@ -418,6 +473,15 @@ impl Session {
                     let _ = writeln!(summary, "- {step_id}: {state}");
                 }
             }
+        }
+        summary.push_str("\n## Token usage\n");
+        summary.push_str(&record.usage.render());
+        summary.push_str("\n## Context packages\n");
+        summary.push_str(&self.context_stats().render(&record.context_measurements));
+        summary.push_str("\n## Audit\n");
+        match self.audit_entries() {
+            Ok(entries) => summary.push_str(&format_audit_entries(&entries)),
+            Err(_) => summary.push_str("- (audit unavailable)\n"),
         }
         summary
     }

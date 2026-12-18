@@ -82,6 +82,99 @@ pub struct ContextPackage {
     pub constraints: Vec<String>,
 }
 
+/// Size summary for one context package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextPackageSize {
+    pub item_count: usize,
+    pub bytes: usize,
+    pub estimated_tokens: u64,
+}
+
+impl ContextPackage {
+    /// Measure the package content plus constraints in bytes and estimated tokens.
+    pub fn size(&self) -> ContextPackageSize {
+        let bytes = self
+            .items
+            .iter()
+            .map(|item| item.content.len())
+            .sum::<usize>()
+            + self
+                .constraints
+                .iter()
+                .map(|constraint| constraint.len())
+                .sum::<usize>();
+        ContextPackageSize {
+            item_count: self.items.len(),
+            bytes,
+            estimated_tokens: crate::usage::estimate_tokens(bytes),
+        }
+    }
+}
+
+/// Estimate the token size of a naive full-repository text dump.
+///
+/// The measurement skips the same ignored directories as context packaging,
+/// never follows symlinks, and ignores binary files. It exists so sessions can
+/// compare curated context packages against an uncurated baseline.
+pub fn estimate_repository_tokens(repo_root: &Path) -> Result<u64> {
+    let bytes = repository_baseline_bytes(repo_root)?;
+    Ok(crate::usage::estimate_tokens(
+        usize::try_from(bytes).unwrap_or(usize::MAX),
+    ))
+}
+
+fn repository_baseline_bytes(repo_root: &Path) -> Result<u64> {
+    let root = fs::canonicalize(repo_root).map_err(|error| {
+        Error::Invalid(format!(
+            "cannot read repository root `{}` for baseline measurement: {error}",
+            repo_root.display()
+        ))
+    })?;
+    if !root.is_dir() {
+        return Err(Error::Invalid(format!(
+            "repository root `{}` is not a directory",
+            root.display()
+        )));
+    }
+    walk_baseline_bytes(&root, 0)
+}
+
+fn walk_baseline_bytes(directory: &Path, depth: usize) -> Result<u64> {
+    if depth > MAX_TREE_DEPTH {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    let mut children = Vec::new();
+    for child in fs::read_dir(directory)? {
+        children.push(child?);
+    }
+    children.sort_by_key(|entry| entry.file_name());
+    for entry in children {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            let name = entry.file_name();
+            if SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) {
+                continue;
+            }
+            total = total.saturating_add(walk_baseline_bytes(&path, depth + 1)?);
+        } else if file_type.is_file() {
+            let file = fs::File::open(&path)?;
+            let mut probe = Vec::new();
+            file.take(8192).read_to_end(&mut probe)?;
+            if probe.contains(&0) {
+                continue;
+            }
+            let length = entry.metadata()?.len();
+            total = total.saturating_add(length);
+        }
+    }
+    Ok(total)
+}
+
 /// Build a context package for `goal` from `repo_root`.
 ///
 /// Relative `explicit` paths are resolved against `repo_root`. A path that
